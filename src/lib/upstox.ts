@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "fs/promises";
 import path from "path";
 import { gunzipSync } from "zlib";
+import { oiSessionDate } from "./marketHours";
 import { FO_STOCKS } from "./symbols";
 
 const INSTRUMENTS_URL =
@@ -438,7 +439,9 @@ export async function fetchSessionOpenOi(
   force = false,
   opts?: { maxFetch?: number },
 ): Promise<Map<string, number>> {
-  const day = istDayKey();
+  // Use last/current trading session day — not calendar midnight "today"
+  // (empty before open / overnight).
+  const day = oiSessionDate();
   const maxFetch = opts?.maxFetch ?? 50;
 
   if (
@@ -459,6 +462,13 @@ export async function fetchSessionOpenOi(
   } else {
     const disk = await readSessionOpenOiDisk(day);
     for (const [k, v] of disk) values.set(k, v);
+  }
+
+  // Overnight / weekend: disk for last session is enough — don't crawl an
+  // empty calendar day.
+  if (values.size >= Math.min(contracts.length, 40) && !force) {
+    sessionOpenOiCache = { day, values };
+    return values;
   }
 
   const pending = contracts.filter((c) => force || !values.has(c.symbol));
@@ -489,7 +499,7 @@ export async function fetchSessionOpenOi(
  */
 export function seedSessionOpenOi(symbol: string, oi: number): void {
   if (!Number.isFinite(oi) || oi <= 0) return;
-  const day = istDayKey();
+  const day = oiSessionDate();
   if (!sessionOpenOiCache || sessionOpenOiCache.day !== day) {
     sessionOpenOiCache = { day, values: new Map() };
   }

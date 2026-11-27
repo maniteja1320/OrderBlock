@@ -32,6 +32,11 @@ html[data-theme="dark"] {
   --font-mono: var(--font-mono);
 }
 
+:root {
+  --font-display: "DM Sans", "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
 * {
   box-sizing: border-box;
 }

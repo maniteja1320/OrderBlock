@@ -32,10 +32,21 @@ export async function loadFoMarketSnapshot(
   if (inflight) return inflight;
 
   const run = (async (): Promise<FoMarketSnapshot> => {
-    const [quotes, dailyMap] = await Promise.all([
-      fetchFoEquityQuotes(false, force),
-      loadFoEquityDailyCandles({ force, concurrency: 4 }),
-    ]);
+    // Quotes refresh on force. Daily bars: disk-first so Chartink isn't blocked
+    // on a multi-minute Upstox crawl when cache already exists (esp. weekends).
+    const quotesP = fetchFoEquityQuotes(false, force);
+    let dailyMap = await loadFoEquityDailyCandles({
+      force: false,
+      diskOnly: true,
+    });
+    // Only crawl Upstox when disk coverage is thin.
+    if (dailyMap.size < 80) {
+      dailyMap = await loadFoEquityDailyCandles({
+        force: false,
+        concurrency: 6,
+      });
+    }
+    const quotes = await quotesP;
     const data: FoMarketSnapshot = {
       updatedAt: new Date().toISOString(),
       quotes,

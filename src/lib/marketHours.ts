@@ -104,3 +104,46 @@ export function isWeekdayMarketHours(now = new Date()): boolean {
   const close = 15 * 60 + 30;
   return mins >= open && mins < close;
 }
+
+/** NSE cash session length (09:15–15:30 IST), minutes. */
+export const NSE_SESSION_MINUTES = 375;
+
+/**
+ * Minutes elapsed in the NSE session for pace metrics.
+ * Live: minutes since 09:15 (clamped 1…375).
+ * Pre-open / closed / holiday / weekend: full session (375) so pace ≈ day totals.
+ */
+export function sessionElapsedMinutes(now = new Date()): number {
+  const status = getMarketStatus(now);
+  if (status.state !== "live") return NSE_SESSION_MINUTES;
+  const p = istParts(now);
+  const mins = p.hour * 60 + p.minute;
+  const open = 9 * 60 + 15;
+  return Math.min(NSE_SESSION_MINUTES, Math.max(1, mins - open));
+}
+
+/** Walk back from a YMD (or Date) to the previous NSE trading day. */
+export function previousTradingDay(from: string | Date = new Date()): string {
+  let d =
+    typeof from === "string"
+      ? new Date(`${from}T12:00:00+05:30`)
+      : new Date(from.getTime());
+  for (let i = 0; i < 15; i++) {
+    d = new Date(d.getTime() - 24 * 60 * 60_000);
+    if (isTradingSessionDay(d)) return getIstClock(d).date;
+  }
+  return typeof from === "string" ? from : getIstClock(from).date;
+}
+
+/**
+ * IST date of the NSE session whose OI / open baselines apply.
+ * After midnight / before 09:15 (and weekends/holidays) → last trading day,
+ * so we don't look for an empty "today" session-open file.
+ */
+export function oiSessionDate(now = new Date()): string {
+  const p = istParts(now);
+  const mins = p.hour * 60 + p.minute;
+  const open = 9 * 60 + 15;
+  if (isTradingSessionDay(now) && mins >= open) return p.date;
+  return previousTradingDay(p.date);
+}

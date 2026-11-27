@@ -48,25 +48,73 @@ export interface SmartMoneySnapshot {
 }
 
 /**
- * Close-location volume split (proxy for aggressor side).
- * buyShare ≈ how close the close sits to the high of the bar.
+ * OHLC volume delta (open-aware body + wick attribution).
+ *
+ * Bull bar: body + lower wick → buy, upper wick → sell
+ * Bear bar: body + upper wick → sell, lower wick → buy
+ * Flat range: split 50/50
+ *
+ * Still an OHLC estimate — not exchange tick aggressor delta.
  */
 export function splitVolume(c: Candle): { buyVol: number; sellVol: number; delta: number } {
-  const range = c.high - c.low;
   const vol = Math.max(0, c.volume || 0);
   if (vol <= 0) return { buyVol: 0, sellVol: 0, delta: 0 };
-  if (range <= 0) {
+
+  const range = c.high - c.low;
+  if (!(range > 0)) {
+    if (c.close > c.open) return { buyVol: vol, sellVol: 0, delta: vol };
+    if (c.close < c.open) return { buyVol: 0, sellVol: vol, delta: -vol };
     const half = vol / 2;
     return { buyVol: half, sellVol: half, delta: 0 };
   }
-  const buyShare = Math.min(1, Math.max(0, (c.close - c.low) / range));
-  const buyVol = vol * buyShare;
-  const sellVol = vol - buyVol;
+
+  const bodyTop = Math.max(c.open, c.close);
+  const bodyBot = Math.min(c.open, c.close);
+  const upperWick = Math.max(0, c.high - bodyTop);
+  const lowerWick = Math.max(0, bodyBot - c.low);
+  const body = Math.max(0, bodyTop - bodyBot);
+
+  let buyPart: number;
+  let sellPart: number;
+  if (c.close > c.open) {
+    // Buyers drove the body; lower wick also absorbed as buy pressure.
+    buyPart = body + lowerWick;
+    sellPart = upperWick;
+  } else if (c.close < c.open) {
+    sellPart = body + upperWick;
+    buyPart = lowerWick;
+  } else {
+    // Doji: classic CLV split.
+    buyPart = c.close - c.low;
+    sellPart = c.high - c.close;
+  }
+
+  const parts = buyPart + sellPart;
+  if (!(parts > 0)) {
+    const half = vol / 2;
+    return { buyVol: half, sellVol: half, delta: 0 };
+  }
+
+  const buyVol = vol * (buyPart / parts);
+  const sellVol = vol * (sellPart / parts);
   return { buyVol, sellVol, delta: buyVol - sellVol };
 }
 
-export function buildDeltaBars(candles: Candle[]): DeltaBar[] {
+/**
+ * Build per-bar volume delta. When `ltfCandles` (e.g. 1m) are provided and denser
+ * than `candles` (e.g. 5m chart), delta is summed from LTF bars inside each HTF
+ * bucket — captures intra-bar reversals better than one CLV on the 5m envelope.
+ */
+export function buildDeltaBars(
+  candles: Candle[],
+  ltfCandles?: Candle[],
+): DeltaBar[] {
   if (!candles.length) return [];
+
+  const useLtf =
+    ltfCandles &&
+    ltfCandles.length > candles.length &&
+    ltfCandles.length >= 2;
 
   const vols = candles.map((c) => c.volume || 0);
   const ranges = candles.map((c) => Math.max(0, c.high - c.low));
@@ -76,12 +124,50 @@ export function buildDeltaBars(candles: Candle[]): DeltaBar[] {
 
   let cvd = 0;
   const out: DeltaBar[] = [];
+  let ltfIdx = 0;
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
-    const { buyVol, sellVol, delta } = splitVolume(c);
+    const nextT =
+      i + 1 < candles.length ? candles[i + 1].time : c.time + 5 * 60;
+
+    let buyVol: number;
+    let sellVol: number;
+    let delta: number;
+    let vol = c.volume || 0;
+
+    if (useLtf) {
+      buyVol = 0;
+      sellVol = 0;
+      vol = 0;
+      while (ltfIdx < ltfCandles!.length && ltfCandles![ltfIdx].time < c.time) {
+        ltfIdx += 1;
+      }
+      let j = ltfIdx;
+      while (j < ltfCandles!.length && ltfCandles![j].time < nextT) {
+        const split = splitVolume(ltfCandles![j]);
+        buyVol += split.buyVol;
+        sellVol += split.sellVol;
+        vol += ltfCandles![j].volume || 0;
+        j += 1;
+      }
+      // If no LTF overlap, fall back to HTF bar split.
+      if (j === ltfIdx) {
+        const split = splitVolume(c);
+        buyVol = split.buyVol;
+        sellVol = split.sellVol;
+        vol = c.volume || 0;
+      }
+      delta = buyVol - sellVol;
+      ltfIdx = j;
+    } else {
+      const split = splitVolume(c);
+      buyVol = split.buyVol;
+      sellVol = split.sellVol;
+      delta = split.delta;
+    }
+
     cvd += delta;
-    const vol = c.volume || 0;
     const range = ranges[i];
     const bigPrint = vol > meanVol + 2 * stdVol && vol > 0;
     const absorption =
@@ -90,6 +176,7 @@ export function buildDeltaBars(candles: Candle[]): DeltaBar[] {
       vol >= meanVol * 1.6 &&
       range > 0 &&
       range <= meanRange * 0.55 &&
+      vol > 0 &&
       Math.abs(delta) / vol < 0.35;
 
     out.push({
@@ -182,8 +269,11 @@ export function buildVolumeProfile(
   };
 }
 
-export function analyzeSmartMoney(candles: Candle[]): SmartMoneySnapshot {
-  const bars = buildDeltaBars(candles);
+export function analyzeSmartMoney(
+  candles: Candle[],
+  opts?: { deltaLtfCandles?: Candle[] },
+): SmartMoneySnapshot {
+  const bars = buildDeltaBars(candles, opts?.deltaLtfCandles);
   const profile = buildVolumeProfile(candles);
   if (!bars.length) {
     return {
@@ -236,6 +326,9 @@ export function analyzeSmartMoney(candles: Candle[]): SmartMoneySnapshot {
   if (divergence !== "none") score += 5;
   score = Math.round(Math.min(100, score));
 
+  const usedLtf =
+    opts?.deltaLtfCandles &&
+    opts.deltaLtfCandles.length > candles.length;
   const noteParts: string[] = [];
   if (bias !== "neutral") noteParts.push(`${bias} tape bias`);
   if (divergence !== "none") noteParts.push(`${divergence} CVD divergence`);
@@ -243,6 +336,11 @@ export function analyzeSmartMoney(candles: Candle[]): SmartMoneySnapshot {
   if (bigPrintCount) noteParts.push(`${bigPrintCount} big prints`);
   if (absorptionCount) noteParts.push(`${absorptionCount} absorption bars`);
   if (profile) noteParts.push(`POC ${profile.poc.toFixed(2)}`);
+  noteParts.push(
+    usedLtf
+      ? "Δ from 1m→5m volume split"
+      : "Δ from 5m OHLC volume split",
+  );
 
   return {
     cvd,

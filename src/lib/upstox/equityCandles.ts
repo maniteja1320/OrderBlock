@@ -279,18 +279,8 @@ function intervalToMinutes(interval: IntradayInterval): number {
   return 5;
 }
 
-async function fetchMinuteCandles(
-  instrumentKey: string,
-  interval: IntradayInterval,
-  sessionDate: string,
-): Promise<Candle[]> {
+async function fetchCandlesFromUrl(url: string): Promise<Candle[]> {
   const token = getAccessToken();
-  const mins = intervalToMinutes(interval);
-  // Upstox v3: /v3/historical-candle/{key}/minutes/{interval}/{to}/{from}
-  const url = `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(
-    instrumentKey,
-  )}/minutes/${mins}/${sessionDate}/${sessionDate}`;
-
   for (let attempt = 0; attempt < 4; attempt++) {
     const res = await fetch(url, {
       headers: {
@@ -310,6 +300,84 @@ async function fetchMinuteCandles(
     return parseUpstoxCandles(json.data?.candles ?? []);
   }
   return [];
+}
+
+async function fetchMinuteCandles(
+  instrumentKey: string,
+  interval: IntradayInterval,
+  sessionDate: string,
+): Promise<Candle[]> {
+  const mins = intervalToMinutes(interval);
+  // Live session: intraday endpoint (dated historical often returns [] while market is open).
+  if (sessionDate === istDayKey()) {
+    const live = await fetchCandlesFromUrl(
+      `https://api.upstox.com/v3/historical-candle/intraday/${encodeURIComponent(
+        instrumentKey,
+      )}/minutes/${mins}`,
+    );
+    if (live.length) return live;
+  }
+  // Upstox v3: /v3/historical-candle/{key}/minutes/{interval}/{to}/{from}
+  return fetchCandlesFromUrl(
+    `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(
+      instrumentKey,
+    )}/minutes/${mins}/${sessionDate}/${sessionDate}`,
+  );
+}
+
+/**
+ * Single-symbol equity intraday candles from Upstox (chart / VWAP).
+ * Tries preferred minute size first, then the other (1 ↔ 5).
+ */
+export async function fetchEquityIntradayForVwap(
+  symbol: string,
+  opts?: { sessionDate?: string; preferMinutes?: 1 | 5 },
+): Promise<Candle[]> {
+  if (!process.env.UPSTOX_ACCESS_TOKEN?.trim()) return [];
+  const sessionDate = opts?.sessionDate ?? istDayKey();
+  const prefer = opts?.preferMinutes ?? 1;
+  const equities = await loadFoEquityInstruments(false);
+  const eq = equities.get(symbol.toUpperCase());
+  if (!eq) return [];
+
+  const tryMins = prefer === 1 ? ([1, 5] as const) : ([5, 1] as const);
+  for (const mins of tryMins) {
+    let bars: Candle[] = [];
+    if (sessionDate === istDayKey()) {
+      bars = await fetchCandlesFromUrl(
+        `https://api.upstox.com/v3/historical-candle/intraday/${encodeURIComponent(
+          eq.instrumentKey,
+        )}/minutes/${mins}`,
+      );
+    }
+    if (!bars.length) {
+      bars = await fetchCandlesFromUrl(
+        `https://api.upstox.com/v3/historical-candle/${encodeURIComponent(
+          eq.instrumentKey,
+        )}/minutes/${mins}/${sessionDate}/${sessionDate}`,
+      );
+    }
+    if (bars.length) {
+      return bars.filter((c) => {
+        const d = new Date(c.time * 1000).toLocaleDateString("en-CA", {
+          timeZone: "Asia/Kolkata",
+        });
+        return d === sessionDate;
+      });
+    }
+  }
+  return [];
+}
+
+/** Session equity bars for the stock popup chart (5m preferred). */
+export async function fetchEquityIntradayForChart(
+  symbol: string,
+  opts?: { sessionDate?: string },
+): Promise<Candle[]> {
+  return fetchEquityIntradayForVwap(symbol, {
+    sessionDate: opts?.sessionDate,
+    preferMinutes: 5,
+  });
 }
 
 /**

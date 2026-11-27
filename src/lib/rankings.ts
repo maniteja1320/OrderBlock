@@ -3,15 +3,28 @@ import {
   computeConviction,
   computeRiskReward,
   computeVwap,
+  computeVwapSeries,
   pctVsVwap,
 } from "./analytics";
 import { getMarketStatus } from "./marketHours";
 import { fetchSymbolFuturesOi } from "./upstox";
+import {
+  fetchEquityDayCandles,
+  fetchEquityIntradayForChart,
+  fetchEquityIntradayForVwap,
+} from "./upstox/equityCandles";
+import { loadFoEquityInstruments } from "./upstox/equityInstruments";
+import { fetchEquityQuoteOne } from "./upstox/equityQuotes";
 import { detectOrderBlocks, buildLevels, todayCandles } from "./orderBlock";
 import { analyzeSmartMoney } from "./smartMoney";
-import { averageDailyMove, buildQuote } from "./strength";
+import {
+  averageDailyMove,
+  buildQuote,
+  buildQuoteFromEquity,
+} from "./strength";
 import { FO_STOCKS, symbolMap } from "./symbols";
 import type {
+  Candle,
   RankedStock,
   RankingsResponse,
   SectorFlow,
@@ -32,6 +45,8 @@ import {
 const avgMoveCache = new Map<string, { value: number; day: string }>();
 let prevRanks = new Map<string, number>();
 let rankingsCache: { at: number; data: RankingsResponse } | null = null;
+const detailCache = new Map<string, { at: number; data: StockDetail }>();
+const DETAIL_TTL_MS = 12_000;
 
 export function getSymbolBoardContext(symbol: string): {
   rank: number;
@@ -86,6 +101,22 @@ async function getAvgDailyMove(symbol: string): Promise<number> {
   const day = istDayKey();
   const hit = avgMoveCache.get(symbol);
   if (hit && hit.day === day) return hit.value;
+
+  // Prefer Upstox daily (already cached per instrument/day).
+  try {
+    const equities = await loadFoEquityInstruments(false);
+    const eq = equities.get(symbol.toUpperCase());
+    if (eq) {
+      const daily = await fetchEquityDayCandles(eq.instrumentKey, 60);
+      if (daily.length >= 10) {
+        const value = averageDailyMove(daily, 50);
+        avgMoveCache.set(symbol, { value, day });
+        return value;
+      }
+    }
+  } catch {
+    /* Yahoo fallback below */
+  }
 
   const daily = await fetchDaily(symbol);
   const value = averageDailyMove(daily, 50);
@@ -212,21 +243,62 @@ export async function getStockDetail(symbol: string): Promise<StockDetail | null
   const meta = symbolMap.get(symbol.toUpperCase());
   if (!meta) return null;
 
-  // Load chart data first; OI is optional and must never block the popup
-  const [{ candles: m1, previousClose, last }, avgDailyMove, m5] =
-    await Promise.all([
-      fetchIntraday1m(meta.symbol),
-      getAvgDailyMove(meta.symbol),
-      fetchIntraday5m(meta.symbol),
+  const cacheKey = meta.symbol;
+  const cached = detailCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < DETAIL_TTL_MS) {
+    return cached.data;
+  }
+
+  const withTimeout = <T,>(p: Promise<T>, ms: number, fallback: T) =>
+    Promise.race([
+      p,
+      new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
     ]);
 
-  // Upstox futures OI — allow a bit longer than NSE (instrument map + quote).
-  const oi = await Promise.race([
-    fetchSymbolFuturesOi(meta.symbol),
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
-  ]);
+  // Upstox quote + 5m chart + 1m for volume-delta + futures OI + avg range.
+  const [eqQuote, upstoxChartBars, upstox1m, oi, avgDailyMove] =
+    await Promise.all([
+      withTimeout(fetchEquityQuoteOne(meta.symbol), 6000, null),
+      withTimeout(fetchEquityIntradayForChart(meta.symbol), 7000, [] as Candle[]),
+      withTimeout(
+        fetchEquityIntradayForVwap(meta.symbol, { preferMinutes: 1 }),
+        7000,
+        [] as Candle[],
+      ),
+      withTimeout(fetchSymbolFuturesOi(meta.symbol), 7000, null),
+      getAvgDailyMove(meta.symbol),
+    ]);
 
-  const quote = buildQuote(meta, m1, previousClose, last, avgDailyMove);
+  let candles = todayCandles(upstoxChartBars);
+  if (!candles.length && upstoxChartBars.length) candles = upstoxChartBars;
+
+  // Yahoo only if Upstox chart bars missing (slow fallback).
+  if (!candles.length) {
+    const m5 = await withTimeout(fetchIntraday5m(meta.symbol), 6000, [] as Candle[]);
+    const yahooSession = todayCandles(m5);
+    candles = yahooSession.length ? yahooSession : m5.slice(-80);
+  }
+
+  let quote =
+    eqQuote != null
+      ? buildQuoteFromEquity(meta, eqQuote, candles, avgDailyMove)
+      : null;
+
+  if (!quote) {
+    // Last resort: Yahoo 1m quote (no Upstox token / quote miss).
+    const m1 = await withTimeout(
+      fetchIntraday1m(meta.symbol),
+      6000,
+      { candles: [] as Candle[], previousClose: 0, last: 0 },
+    );
+    quote = buildQuote(
+      meta,
+      m1.candles.length ? todayCandles(m1.candles) : candles,
+      m1.previousClose,
+      m1.last,
+      avgDailyMove,
+    );
+  }
   if (!quote) return null;
 
   const side: Side = quote.side === "neutral"
@@ -235,19 +307,16 @@ export async function getStockDetail(symbol: string): Promise<StockDetail | null
       : "bearish"
     : quote.side;
 
-  const session = todayCandles(m5);
-  const candles = session.length ? session : m5.slice(-80);
-  const zones = detectOrderBlocks(session.length ? session : m5, side);
+  const zones = detectOrderBlocks(candles, side);
   const current =
     zones.find((z) => z.confirmed && z.isCurrent) ??
     zones.filter((z) => z.confirmed).at(-1) ??
     zones.find((z) => z.isCurrent) ??
     zones.at(-1);
-  const levelCandles = session.length ? session : m5;
-  const levels = buildLevels(current, levelCandles, side, zones);
+  const levels = buildLevels(current, candles, side, zones);
 
-  const vwapCandles = todayCandles(m1).length ? todayCandles(m1) : m1;
-  const vwap = computeVwap(vwapCandles.length ? vwapCandles : candles);
+  const vwap = computeVwap(candles);
+  const vwapSeries = computeVwapSeries(candles);
   const rr = computeRiskReward(current?.confirmed ? current : undefined, levels, side);
   const board = getSymbolBoardContext(meta.symbol);
   const oiChangePct = oi?.oiChangePct ?? null;
@@ -285,7 +354,10 @@ export async function getStockDetail(symbol: string): Promise<StockDetail | null
     rule,
   };
 
-  const sm = analyzeSmartMoney(candles);
+  const deltaLtf = todayCandles(upstox1m);
+  const sm = analyzeSmartMoney(candles, {
+    deltaLtfCandles: deltaLtf.length > candles.length ? deltaLtf : undefined,
+  });
   const smartMoney: SmartMoneyDetail = {
     cvd: sm.cvd,
     lastDelta: sm.lastDelta,
@@ -315,14 +387,17 @@ export async function getStockDetail(symbol: string): Promise<StockDetail | null
     })),
   };
 
-  return {
+  const detail: StockDetail = {
     quote,
     candles,
+    vwapSeries: vwapSeries.length ? vwapSeries : undefined,
     zones,
     levels,
     stats,
     smartMoney,
   };
+  detailCache.set(cacheKey, { at: Date.now(), data: detail });
+  return detail;
 }
 
 let smartMoneyCache: { at: number; rows: SmartMoneyScanRow[] } | null = null;

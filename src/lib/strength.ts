@@ -1,3 +1,5 @@
+import type { EquityQuote } from "./upstox/equityQuotes";
+import { equityChangePct } from "./upstox/equityQuotes";
 import type { Candle, Side, StockMeta, StockQuote } from "./types";
 
 /**
@@ -89,6 +91,72 @@ export function buildQuote(
     low,
     last: price,
     previousClose: base,
+    changePct,
+    volume,
+    avgDailyMove,
+    strength,
+    side,
+    upMove,
+    downMove,
+  };
+}
+
+/** Build terminal quote from Upstox equity quote (+ optional session candles). */
+export function buildQuoteFromEquity(
+  meta: StockMeta,
+  eq: EquityQuote,
+  sessionCandles: Candle[],
+  avgDailyMove: number,
+): StockQuote | null {
+  const last = Number(eq.last_price ?? 0);
+  const open = Number(eq.ohlc?.open ?? sessionCandles[0]?.open ?? 0);
+  const qHigh = Number(eq.ohlc?.high ?? NaN);
+  const qLow = Number(eq.ohlc?.low ?? NaN);
+  const candleHigh = sessionCandles.length
+    ? Math.max(...sessionCandles.map((c) => c.high))
+    : NaN;
+  const candleLow = sessionCandles.length
+    ? Math.min(...sessionCandles.map((c) => c.low))
+    : NaN;
+  const high = [qHigh, candleHigh, last].filter(Number.isFinite).reduce(
+    (a, b) => Math.max(a, b),
+    Number.NEGATIVE_INFINITY,
+  );
+  const low = [qLow, candleLow, last].filter(Number.isFinite).reduce(
+    (a, b) => Math.min(a, b),
+    Number.POSITIVE_INFINITY,
+  );
+  if (!Number.isFinite(last) || last <= 0) {
+    if (!sessionCandles.length) return null;
+    return buildQuote(meta, sessionCandles, 0, 0, avgDailyMove);
+  }
+  if (!Number.isFinite(high) || !Number.isFinite(low)) return null;
+
+  const previousClose = Number(
+    eq.prev_close_price ?? eq.ohlc?.close ?? open ?? last,
+  );
+  const volume =
+    Number(eq.volume ?? 0) ||
+    sessionCandles.reduce((s, c) => s + (c.volume || 0), 0);
+  const changePct = equityChangePct(eq);
+  const price = last;
+  const { strength, side, upMove, downMove } = computeStrengthFromSession(
+    open || price,
+    high,
+    low,
+    price,
+    avgDailyMove,
+  );
+
+  return {
+    symbol: meta.symbol,
+    name: meta.name,
+    sector: meta.sector,
+    open: open || price,
+    high,
+    low,
+    last: price,
+    previousClose: previousClose || open || price,
     changePct,
     volume,
     avgDailyMove,
