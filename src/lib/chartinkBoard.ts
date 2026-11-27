@@ -1,12 +1,22 @@
 import type { BullVsBearResponse } from "./bullVsBearTypes";
 import type { ChartinkBoardResponse } from "./chartinkBoardTypes";
 import type { FoGainerRow, FoGainersResponse } from "./foGainersTypes";
-import { getIstClock, getMarketStatus } from "./marketHours";
+import {
+  getIstClock,
+  getMarketStatus,
+  NSE_SESSION_MINUTES,
+  oiSessionDate,
+  sessionElapsedMinutes,
+} from "./marketHours";
 import type { NarrowCprResponse, NarrowCprRow } from "./narrowCprTypes";
 import type {
   Near52WeekHighResponse,
   Near52WeekHighRow,
 } from "./near52WeekHighTypes";
+import type {
+  OiChangeSpeedResponse,
+  OiChangeSpeedRow,
+} from "./oiChangeSpeedTypes";
 import type {
   OiOptionsStockRow,
   OiOptionsStocksResponse,
@@ -17,11 +27,23 @@ import {
 } from "./foMarketSnapshot";
 import { FO_STOCKS } from "./symbols";
 import type { Candle } from "./types";
+import {
+  fetchFuturesQuotes,
+  fetchSessionOpenOi,
+  loadNearestFutures,
+  resolveQuoteForContract,
+  seedSessionOpenOi,
+  type UpstoxQuote,
+} from "./upstox";
 import { avgVolume20d } from "./upstox/equityCandles";
 import {
   equityChangePct,
   type EquityQuote,
 } from "./upstox/equityQuotes";
+import type {
+  VolumeChangeSpeedResponse,
+  VolumeChangeSpeedRow,
+} from "./volumeChangeSpeedTypes";
 import type {
   VolumeIncreaseResponse,
   VolumeIncreaseRow,
@@ -126,6 +148,52 @@ function buildVolumeIncrease(
   };
 }
 
+/**
+ * Volume change speed: how fast volume is printing vs a typical full-day pace.
+ * speedPct = (volume / (elapsed/375) / SMA20 − 1) × 100
+ */
+function buildVolumeChangeSpeed(
+  quotes: Map<string, EquityQuote>,
+  dailyMap: Map<string, Candle[]>,
+  istDate: string,
+): VolumeChangeSpeedResponse {
+  const elapsedMins = sessionElapsedMinutes();
+  const frac = elapsedMins / NSE_SESSION_MINUTES;
+  const rows: VolumeChangeSpeedRow[] = [];
+  for (const meta of FO_STOCKS) {
+    const daily = dailyMap.get(meta.symbol);
+    if (!daily?.length) continue;
+    const sma20 = avgVolume20d(daily, istDate);
+    if (sma20 == null || !(sma20 > 0)) continue;
+    const q = quotes.get(meta.symbol);
+    const quoteVol = Number(q?.volume ?? 0);
+    const candleVol = todayVolumeFromDaily(daily, istDate) ?? 0;
+    const volume = quoteVol > 0 ? quoteVol : candleVol;
+    if (!(volume > 0) || !(frac > 0)) continue;
+    const paceVol = volume / frac;
+    const speedPct = ((paceVol - sma20) / sma20) * 100;
+    if (!Number.isFinite(speedPct)) continue;
+    rows.push({
+      symbol: meta.symbol,
+      name: meta.name,
+      sector: meta.sector,
+      volume,
+      sma20,
+      elapsedMins,
+      speedPct,
+    });
+  }
+  rows.sort((a, b) => b.speedPct - a.speedPct);
+  return {
+    updatedAt: new Date().toISOString(),
+    marketStatus: getMarketStatus(),
+    universe: FO_STOCKS.length,
+    scanned: rows.length,
+    rows,
+    source: "upstox",
+  };
+}
+
 function buildOiOptions(
   quotes: Map<string, EquityQuote>,
 ): OiOptionsStocksResponse {
@@ -152,6 +220,54 @@ function buildOiOptions(
       Math.abs(b.changePct) - Math.abs(a.changePct) ||
       b.changePct - a.changePct,
   );
+  return {
+    updatedAt: new Date().toISOString(),
+    marketStatus: getMarketStatus(),
+    universe: FO_STOCKS.length,
+    scanned: rows.length,
+    rows,
+    source: "upstox",
+  };
+}
+
+/**
+ * OI change speed from nearest-month futures OI vs session-open baseline.
+ * speedPct = oiChangePct / (elapsed/375)
+ */
+function buildOiChangeSpeed(
+  futures: Awaited<ReturnType<typeof loadNearestFutures>>,
+  futQuotes: Map<string, UpstoxQuote>,
+  openOiMap: Map<string, number>,
+): OiChangeSpeedResponse {
+  const elapsedMins = sessionElapsedMinutes();
+  const frac = elapsedMins / NSE_SESSION_MINUTES;
+  const rows: OiChangeSpeedRow[] = [];
+
+  for (const meta of FO_STOCKS) {
+    const contract = futures.get(meta.symbol);
+    if (!contract) continue;
+    const q = resolveQuoteForContract(futQuotes, contract);
+    if (!q) continue;
+    const oi = Number(q.oi ?? 0);
+    const openOi = openOiMap.get(meta.symbol);
+    if (!(oi > 0) || openOi == null || !(openOi > 0) || !(frac > 0)) continue;
+    const oiChangePct = ((oi - openOi) / openOi) * 100;
+    if (!Number.isFinite(oiChangePct)) continue;
+    const speedPct = oiChangePct / frac;
+    if (!Number.isFinite(speedPct)) continue;
+    rows.push({
+      symbol: meta.symbol,
+      name: meta.name,
+      sector: meta.sector,
+      oi,
+      openOi,
+      oiChangePct,
+      elapsedMins,
+      speedPct,
+    });
+  }
+
+  rows.sort((a, b) => b.speedPct - a.speedPct || b.oiChangePct - a.oiChangePct);
   return {
     updatedAt: new Date().toISOString(),
     marketStatus: getMarketStatus(),
@@ -316,7 +432,9 @@ function emptyBoard(msg: string): ChartinkBoardResponse {
       source: "upstox",
     },
     volumeIncrease: { ...base, rows: [] },
+    volumeChangeSpeed: { ...base, rows: [] },
     oiOptionsStocks: { ...base, rows: [] },
+    oiChangeSpeed: { ...base, rows: [] },
     foGainers: { ...base, rows: [] },
     foLosers: { ...base, rows: [] },
     narrowCpr: { ...base, rows: [] },
@@ -326,8 +444,8 @@ function emptyBoard(msg: string): ChartinkBoardResponse {
 }
 
 /**
- * Chartink dashboards from the shared Upstox F&O snapshot
- * (same quotes + daily candles as TradeFinder).
+ * Chartink cash dashboards from shared Upstox equity snapshot only.
+ * OI change speed is a separate endpoint so futures OI never blocks these.
  */
 export async function computeChartinkBoard(
   force = false,
@@ -348,7 +466,9 @@ export async function computeChartinkBoard(
   }
 
   try {
-    const istDate = getIstClock().date;
+    // Last/current trading session day — not calendar midnight "today",
+    // so volume % / speed stay on the last session overnight / pre-open.
+    const istDate = oiSessionDate();
     const snap = snapshot ?? (await loadFoMarketSnapshot(force));
     const { quotes, dailyMap, updatedAt } = snap;
 
@@ -356,7 +476,17 @@ export async function computeChartinkBoard(
       updatedAt,
       bullVsBear: buildBullVsBear(quotes),
       volumeIncrease: buildVolumeIncrease(quotes, dailyMap, istDate),
+      volumeChangeSpeed: buildVolumeChangeSpeed(quotes, dailyMap, istDate),
       oiOptionsStocks: buildOiOptions(quotes),
+      // Filled by /api/chartink/oi-speed in parallel on the client.
+      oiChangeSpeed: {
+        updatedAt,
+        marketStatus: getMarketStatus(),
+        universe: FO_STOCKS.length,
+        scanned: 0,
+        rows: [],
+        source: "upstox",
+      },
       foGainers: buildMovers(quotes, "gainers"),
       foLosers: buildMovers(quotes, "losers"),
       narrowCpr: buildNarrowCpr(quotes, dailyMap, istDate),
@@ -368,6 +498,87 @@ export async function computeChartinkBoard(
     const msg = e instanceof Error ? e.message : "Chartink board failed";
     const data = emptyBoard(msg);
     boardCache = { at: now, data };
+    return data;
+  }
+}
+
+let oiSpeedCache: { at: number; data: OiChangeSpeedResponse } | null = null;
+
+/**
+ * Futures OI change speed only — disk-first session-open baselines.
+ * Kept off the main Chartink board so cash dashboards stay fast.
+ */
+export async function computeOiChangeSpeedBoard(
+  force = false,
+): Promise<OiChangeSpeedResponse> {
+  const now = Date.now();
+  if (!force && oiSpeedCache && now - oiSpeedCache.at < BOARD_CACHE_MS) {
+    return oiSpeedCache.data;
+  }
+
+  if (!process.env.UPSTOX_ACCESS_TOKEN?.trim()) {
+    const data: OiChangeSpeedResponse = {
+      updatedAt: new Date().toISOString(),
+      marketStatus: getMarketStatus(),
+      universe: FO_STOCKS.length,
+      scanned: 0,
+      rows: [],
+      source: "upstox",
+      error:
+        "UPSTOX_ACCESS_TOKEN missing. Add it to .env.local and restart the server.",
+    };
+    oiSpeedCache = { at: now, data };
+    return data;
+  }
+
+  try {
+    const futures = await loadNearestFutures(false);
+    const contracts = [...futures.values()];
+    const [futQuotes, openOiMap] = await Promise.all([
+      contracts.length
+        ? fetchFuturesQuotes(
+            contracts.map((c) => c.instrumentKey),
+            force,
+          )
+        : Promise.resolve(new Map<string, UpstoxQuote>()),
+      contracts.length
+        ? fetchSessionOpenOi(contracts, force, {
+            // Warm today's baselines when disk is empty (new session day).
+            // Keep batch modest so Chartink cash boards stay on the other API.
+            maxFetch: force ? 80 : 50,
+          })
+        : Promise.resolve(new Map<string, number>()),
+    ]);
+
+    // Early session / missing 5m bar: seed open OI once from live quote.
+    const ist = getIstClock();
+    const mins = ist.hour * 60 + ist.minute;
+    const earlySession = mins >= 9 * 60 + 15 && mins < 9 * 60 + 45;
+    if (earlySession || openOiMap.size < 40) {
+      for (const c of contracts) {
+        if (openOiMap.has(c.symbol)) continue;
+        const q = resolveQuoteForContract(futQuotes, c);
+        const oi = Number(q?.oi ?? 0);
+        if (!(oi > 0)) continue;
+        seedSessionOpenOi(c.symbol, oi);
+        openOiMap.set(c.symbol, oi);
+      }
+    }
+
+    const data = buildOiChangeSpeed(futures, futQuotes, openOiMap);
+    oiSpeedCache = { at: now, data };
+    return data;
+  } catch (e) {
+    const data: OiChangeSpeedResponse = {
+      updatedAt: new Date().toISOString(),
+      marketStatus: getMarketStatus(),
+      universe: FO_STOCKS.length,
+      scanned: 0,
+      rows: [],
+      source: "upstox",
+      error: e instanceof Error ? e.message : "OI change speed failed",
+    };
+    oiSpeedCache = { at: now, data };
     return data;
   }
 }

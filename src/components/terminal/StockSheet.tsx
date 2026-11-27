@@ -39,7 +39,7 @@ export function StockSheet({
     setError(null);
     setDetail(null);
     const ctrl = new AbortController();
-    const kill = setTimeout(() => ctrl.abort(), 20_000);
+    const kill = setTimeout(() => ctrl.abort("timeout"), 20_000);
 
     fetch(`/api/stock/${encodeURIComponent(symbol)}`, { signal: ctrl.signal })
       .then(async (r) => {
@@ -50,15 +50,17 @@ export function StockSheet({
         if (!cancelled) setDetail(data);
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
-          const aborted =
-            err instanceof DOMException && err.name === "AbortError";
-          setError(
-            aborted
-              ? "Timed out loading stock data. Try again."
-              : "Could not load chart data",
-          );
-        }
+        if (cancelled) return;
+        const name =
+          err && typeof err === "object" && "name" in err
+            ? String((err as { name?: unknown }).name)
+            : "";
+        const aborted = name === "AbortError" || ctrl.signal.aborted;
+        setError(
+          aborted
+            ? "Timed out loading stock data. Try again."
+            : "Could not load chart data",
+        );
       })
       .finally(() => {
         clearTimeout(kill);
@@ -66,6 +68,8 @@ export function StockSheet({
       });
     return () => {
       cancelled = true;
+      clearTimeout(kill);
+      ctrl.abort("unmount");
     };
   }, [symbol]);
 
@@ -261,8 +265,8 @@ export function StockSheet({
                   value={s?.vwap != null ? s.vwap.toFixed(2) : "—"}
                   sub={
                     s?.pctAboveVwap != null
-                      ? `${s.pctAboveVwap >= 0 ? "+" : ""}${s.pctAboveVwap.toFixed(2)}%`
-                      : undefined
+                      ? `${s.pctAboveVwap >= 0 ? "+" : ""}${s.pctAboveVwap.toFixed(2)}% vs LTP`
+                      : "session VWAP"
                   }
                   tone={
                     s?.pctAboveVwap == null
@@ -406,6 +410,7 @@ export function StockSheet({
                   zones={detail.zones}
                   levels={detail.levels}
                   vwap={s?.vwap ?? null}
+                  vwapSeries={detail.vwapSeries}
                   smartMoney={detail.smartMoney}
                   height={420}
                 />
@@ -415,7 +420,7 @@ export function StockSheet({
                 <p className="border-t border-[var(--border)] px-4 py-2 text-[11px] text-[var(--muted)]">
                   {detail.smartMoney.note}
                   <span className="ml-1 opacity-70">
-                    · OHLC proxy (not tick footprint)
+                    · Δ = buy−sell volume (1m→5m OHLC split; not tick footprint)
                   </span>
                 </p>
               )}

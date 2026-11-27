@@ -159,6 +159,8 @@ export interface SmartMoneyScanRow {
 export interface StockDetail {
   quote: StockQuote;
   candles: Candle[];
+  /** Running session VWAP from Upstox equity candles (for chart curve). */
+  vwapSeries?: Array<{ time: number; value: number }>;
   zones: OrderBlockZone[];
   levels: LevelMark[];
   stats: StockPopupStats;

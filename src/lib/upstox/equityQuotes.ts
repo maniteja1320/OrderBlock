@@ -142,3 +142,72 @@ export function equityChangePct(q: EquityQuote): number {
   }
   return 0;
 }
+
+const oneQuoteCache = new Map<string, { at: number; quote: EquityQuote }>();
+const ONE_QUOTE_TTL_MS = 8_000;
+const oneQuoteInflight = new Map<string, Promise<EquityQuote | null>>();
+
+/**
+ * Single-symbol NSE equity quote (fast path for stock popup).
+ * Avoids pulling the full F&O quote universe.
+ */
+export async function fetchEquityQuoteOne(
+  symbol: string,
+): Promise<EquityQuote | null> {
+  if (!process.env.UPSTOX_ACCESS_TOKEN?.trim()) return null;
+  const sym = symbol.toUpperCase();
+  const now = Date.now();
+  const hit = oneQuoteCache.get(sym);
+  if (hit && now - hit.at < ONE_QUOTE_TTL_MS) return hit.quote;
+
+  const pending = oneQuoteInflight.get(sym);
+  if (pending) return pending;
+
+  const run = (async (): Promise<EquityQuote | null> => {
+    try {
+      const equities = await loadFoEquityInstruments(false);
+      const eq = equities.get(sym);
+      if (!eq) return null;
+
+      const token = getAccessToken();
+      const key = encodeURIComponent(eq.instrumentKey);
+      let quote: EquityQuote | null = null;
+      for (const base of [
+        "https://api.upstox.com/v3/market-quote/quotes",
+        "https://api.upstox.com/v2/market-quote/quotes",
+      ]) {
+        const res = await fetch(`${base}?instrument_key=${key}`, {
+          headers: {
+            Accept: "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          if (base.includes("/v3/")) continue;
+          return null;
+        }
+        const json = (await res.json()) as {
+          data?: Record<string, EquityQuote>;
+        };
+        const first = json.data ? Object.values(json.data)[0] : null;
+        if (first) {
+          quote = first;
+          break;
+        }
+      }
+      if (!quote) return null;
+      oneQuoteCache.set(sym, { at: Date.now(), quote });
+      return quote;
+    } catch {
+      return null;
+    }
+  })();
+
+  oneQuoteInflight.set(sym, run);
+  try {
+    return await run;
+  } finally {
+    oneQuoteInflight.delete(sym);
+  }
+}

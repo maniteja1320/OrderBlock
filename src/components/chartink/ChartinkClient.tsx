@@ -7,15 +7,20 @@ import type { ChartinkBoardResponse } from "@/lib/chartinkBoardTypes";
 import type { FoGainersResponse } from "@/lib/foGainersTypes";
 import type { NarrowCprResponse } from "@/lib/narrowCprTypes";
 import type { Near52WeekHighResponse } from "@/lib/near52WeekHighTypes";
+import type { OiChangeSpeedResponse } from "@/lib/oiChangeSpeedTypes";
 import type { OiOptionsStocksResponse } from "@/lib/oiOptionsStocksTypes";
+import type { VolumeChangeSpeedResponse } from "@/lib/volumeChangeSpeedTypes";
 import type { VolumeIncreaseResponse } from "@/lib/volumeIncreaseTypes";
 
 export function ChartinkClient() {
   const [bullBear, setBullBear] = useState<BullVsBearResponse | null>(null);
   const [volume, setVolume] = useState<VolumeIncreaseResponse | null>(null);
+  const [volumeSpeed, setVolumeSpeed] =
+    useState<VolumeChangeSpeedResponse | null>(null);
   const [oiStocks, setOiStocks] = useState<OiOptionsStocksResponse | null>(
     null,
   );
+  const [oiSpeed, setOiSpeed] = useState<OiChangeSpeedResponse | null>(null);
   const [gainers, setGainers] = useState<FoGainersResponse | null>(null);
   const [losers, setLosers] = useState<FoGainersResponse | null>(null);
   const [narrowCpr, setNarrowCpr] = useState<NarrowCprResponse | null>(null);
@@ -24,27 +29,65 @@ export function ChartinkClient() {
   const [boardError, setBoardError] = useState<string | null>(null);
 
   const loadBoard = useCallback(async (force = false) => {
+    const q = force ? "?force=1" : "";
+    const ctrl = new AbortController();
+    const kill = window.setTimeout(() => ctrl.abort("timeout"), 90_000);
     try {
       setBoardError(null);
-      const res = await fetch(`/api/chartink/board${force ? "?force=1" : ""}`);
-      const json = (await res.json()) as ChartinkBoardResponse;
-      if (!res.ok && !json.bullVsBear) {
-        throw new Error(json.error || "Failed to load Chartink board");
-      }
+      // Cash boards + OI speed in parallel — show OI speed as soon as it lands.
+      const boardP = fetch(`/api/chartink/board${q}`, { signal: ctrl.signal })
+        .then(async (res) => {
+          const json = (await res.json()) as ChartinkBoardResponse;
+          if (!res.ok && !json.bullVsBear) {
+            throw new Error(json.error || "Failed to load Chartink board");
+          }
+          return json;
+        });
+      const oiSpeedP = fetch(`/api/chartink/oi-speed${q}`, {
+        signal: ctrl.signal,
+      })
+        .then(async (res) => {
+          const json = (await res.json()) as OiChangeSpeedResponse;
+          if (!res.ok && !json.rows) {
+            throw new Error(json.error || "Failed to load OI change speed");
+          }
+          return json;
+        })
+        .catch(() => null);
+
+      void oiSpeedP.then((oi) => {
+        if (oi) setOiSpeed(oi);
+      });
+
+      const json = await boardP;
       setBullBear(json.bullVsBear);
       setVolume(json.volumeIncrease);
+      setVolumeSpeed(json.volumeChangeSpeed);
       setOiStocks(json.oiOptionsStocks);
       setGainers(json.foGainers);
       setLosers(json.foLosers);
       setNarrowCpr(json.narrowCpr);
       setNear52(json.near52WeekHigh);
       if (json.error) setBoardError(json.error);
-    } catch (e) {
-      setBoardError(
-        e instanceof Error ? e.message : "Could not refresh Chartink board.",
-      );
-    } finally {
       setLoading(false);
+
+      const oi = await oiSpeedP;
+      if (oi) setOiSpeed(oi);
+    } catch (e) {
+      const name =
+        e && typeof e === "object" && "name" in e
+          ? String((e as { name?: unknown }).name)
+          : "";
+      setBoardError(
+        name === "AbortError"
+          ? "Chartink board timed out — try Refresh (first load can be slow)."
+          : e instanceof Error
+            ? e.message
+            : "Could not refresh Chartink board.",
+      );
+      setLoading(false);
+    } finally {
+      window.clearTimeout(kill);
     }
   }, []);
 
@@ -95,6 +138,11 @@ export function ChartinkClient() {
             loading={loading}
             error={null}
           />
+          <VolumeChangeSpeedPanel
+            data={volumeSpeed}
+            loading={loading}
+            error={null}
+          />
           <FoMoversPanel
             title="F&O gainers"
             side="gainers"
@@ -111,6 +159,11 @@ export function ChartinkClient() {
         <div className="flex min-h-0 flex-col gap-4">
           <OiOptionsStocksPanel
             data={oiStocks}
+            loading={loading}
+            error={null}
+          />
+          <OiChangeSpeedPanel
+            data={oiSpeed}
             loading={loading}
             error={null}
           />
@@ -380,6 +433,142 @@ function VolumeIncreasePanel({
                     marginBottom: i === topRows.length - 1 ? 0 : VOL_ROW_GAP,
                   }}
                   title={`${row.name} · vol ${formatVol(row.volume)} · SMA20 ${formatVol(row.sma20)}`}
+                >
+                  <span className="w-[5.5rem] shrink-0 truncate font-medium">
+                    {row.symbol}
+                  </span>
+                  <span className="w-12 shrink-0 tabular-nums text-[var(--muted)]">
+                    {formatVol(row.volume)}
+                  </span>
+                  <div className="relative h-4 min-w-0 flex-1 overflow-hidden rounded bg-[var(--surface)]">
+                    <div
+                      className={`absolute inset-y-0 left-0 rounded transition-all ${
+                        positive ? "bg-emerald-500/80" : "bg-red-500/80"
+                      }`}
+                      style={{ width: `${width}%` }}
+                    />
+                  </div>
+                  <span
+                    className={`w-14 shrink-0 text-right tabular-nums font-medium ${
+                      positive ? "text-emerald-600" : "text-red-600"
+                    }`}
+                  >
+                    {positive ? "+" : ""}
+                    {pct.toFixed(1)}%
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function VolumeChangeSpeedPanel({
+  data,
+  loading,
+  error,
+}: {
+  data: VolumeChangeSpeedResponse | null;
+  loading: boolean;
+  error: string | null;
+}) {
+  const topRows = useMemo(
+    () => (data?.rows ?? []).slice(0, VOL_VISIBLE),
+    [data],
+  );
+  const maxAbs = useMemo(() => {
+    let m = 1;
+    for (const r of topRows) {
+      const a = Math.abs(r.speedPct);
+      if (a > m) m = a;
+    }
+    return m;
+  }, [topRows]);
+  const elapsed = topRows[0]?.elapsedMins;
+
+  return (
+    <section className="flex h-full min-h-0 flex-col rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
+      <div className="mb-3 min-h-[4.25rem]">
+        <h2 className="text-base font-semibold tracking-tight">
+          Volume change speed
+        </h2>
+        <p className="mt-0.5 text-xs text-[var(--muted)]">
+          (Vol ÷ session-elapsed) / SMA20 − 1 × 100 · F&amp;O only
+          {data?.updatedAt && (
+            <>
+              {" · "}
+              {new Date(data.updatedAt).toLocaleTimeString("en-IN", {
+                timeZone: "Asia/Kolkata",
+                hour: "2-digit",
+                minute: "2-digit",
+              })}{" "}
+              IST
+            </>
+          )}
+        </p>
+        {data && (
+          <p className="mt-1 text-[11px] text-[var(--muted)]">
+            Top {topRows.length}
+            {elapsed != null ? ` · ${elapsed}m elapsed` : ""}
+            {data.marketStatus?.label ? ` · ${data.marketStatus.label}` : ""}
+            {loading ? " · updating…" : ""}
+          </p>
+        )}
+      </div>
+
+      {error && (
+        <div className="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+          {error}
+        </div>
+      )}
+
+      {topRows.length === 0 && !loading ? (
+        <p className="py-12 text-center text-sm text-[var(--muted)]">
+          No volume-speed rows yet
+        </p>
+      ) : loading && topRows.length === 0 ? (
+        <p className="py-12 text-center text-sm text-[var(--muted)]">
+          Loading volume change speed…
+        </p>
+      ) : (
+        <div
+          className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--surface-2)]/40 text-sm"
+          style={{ height: VOL_BOX_HEIGHT }}
+        >
+          <div
+            className="flex items-center gap-2 border-b border-[var(--border)] px-3 text-[10px] font-medium uppercase tracking-wide text-[var(--muted)]"
+            style={{ height: VOL_HEADER_H }}
+          >
+            <span className="w-[5.5rem] shrink-0">Stock</span>
+            <span className="w-12 shrink-0">Volume</span>
+            <span className="min-w-0 flex-1">Speed</span>
+            <span className="w-14 shrink-0 text-right">%</span>
+          </div>
+          <ul
+            className="px-3"
+            style={{
+              height: VOL_LIST_HEIGHT,
+              paddingTop: VOL_LIST_PAD,
+              paddingBottom: VOL_LIST_PAD,
+              overflow: "hidden",
+            }}
+          >
+            {topRows.map((row, i) => {
+              const pct = row.speedPct;
+              const width = Math.min(100, (Math.abs(pct) / maxAbs) * 100);
+              const positive = pct >= 0;
+              return (
+                <li
+                  key={row.symbol}
+                  className="flex items-center gap-2 text-xs"
+                  style={{
+                    height: VOL_ROW_H,
+                    marginBottom: i === topRows.length - 1 ? 0 : VOL_ROW_GAP,
+                  }}
+                  title={`${row.name} · vol ${formatVol(row.volume)} · SMA20 ${formatVol(row.sma20)} · ${row.elapsedMins}m pace`}
                 >
                   <span className="w-[5.5rem] shrink-0 truncate font-medium">
                     {row.symbol}
@@ -775,6 +964,147 @@ function NarrowCprPanel({
   );
 }
 
+function OiChangeSpeedPanel({
+  data,
+  loading,
+  error,
+}: {
+  data: OiChangeSpeedResponse | null;
+  loading: boolean;
+  error: string | null;
+}) {
+  const topRows = useMemo(
+    () => (data?.rows ?? []).slice(0, VOL_VISIBLE),
+    [data],
+  );
+  const maxAbs = useMemo(() => {
+    let m = 1;
+    for (const r of topRows) {
+      const a = Math.abs(r.speedPct);
+      if (a > m) m = a;
+    }
+    return m;
+  }, [topRows]);
+  const elapsed = topRows[0]?.elapsedMins;
+
+  return (
+    <section className="flex h-full min-h-0 flex-col rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
+      <div className="mb-3 min-h-[4.25rem]">
+        <h2 className="text-base font-semibold tracking-tight">
+          OI change speed
+        </h2>
+        <p className="mt-0.5 text-xs text-[var(--muted)]">
+          OI% vs session open ÷ elapsed · nearest futures · F&amp;O only
+          {data?.updatedAt && (
+            <>
+              {" · "}
+              {new Date(data.updatedAt).toLocaleTimeString("en-IN", {
+                timeZone: "Asia/Kolkata",
+                hour: "2-digit",
+                minute: "2-digit",
+              })}{" "}
+              IST
+            </>
+          )}
+        </p>
+        {data && (
+          <p className="mt-1 text-[11px] text-[var(--muted)]">
+            Top {topRows.length}
+            {elapsed != null ? ` · ${elapsed}m elapsed` : ""}
+            {data.marketStatus?.label ? ` · ${data.marketStatus.label}` : ""}
+            {loading ? " · updating…" : ""}
+          </p>
+        )}
+      </div>
+
+      {error && (
+        <div className="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+          {error}
+        </div>
+      )}
+
+      {topRows.length === 0 && !loading ? (
+        <p className="py-12 text-center text-sm text-[var(--muted)]">
+          No OI-speed rows yet (needs session-open OI baseline)
+        </p>
+      ) : loading && topRows.length === 0 ? (
+        <p className="py-12 text-center text-sm text-[var(--muted)]">
+          Loading OI change speed…
+        </p>
+      ) : (
+        <div
+          className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--surface-2)]/40 text-sm"
+          style={{ height: VOL_BOX_HEIGHT }}
+        >
+          <div
+            className="flex items-center gap-2 border-b border-[var(--border)] px-3 text-[10px] font-medium uppercase tracking-wide text-[var(--muted)]"
+            style={{ height: VOL_HEADER_H }}
+          >
+            <span className="w-[5.5rem] shrink-0">Stock</span>
+            <span className="w-12 shrink-0 text-right">OI%</span>
+            <span className="min-w-0 flex-1">Speed</span>
+            <span className="w-14 shrink-0 text-right">%</span>
+          </div>
+          <ul
+            className="px-3"
+            style={{
+              height: VOL_LIST_HEIGHT,
+              paddingTop: VOL_LIST_PAD,
+              paddingBottom: VOL_LIST_PAD,
+              overflow: "hidden",
+            }}
+          >
+            {topRows.map((row, i) => {
+              const pct = row.speedPct;
+              const width = Math.min(100, (Math.abs(pct) / maxAbs) * 100);
+              const positive = pct >= 0;
+              return (
+                <li
+                  key={row.symbol}
+                  className="flex items-center gap-2 text-xs"
+                  style={{
+                    height: VOL_ROW_H,
+                    marginBottom: i === topRows.length - 1 ? 0 : VOL_ROW_GAP,
+                  }}
+                  title={`${row.name} · OI ${formatOi(row.oi)} · open ${formatOi(row.openOi)} · session ${row.oiChangePct >= 0 ? "+" : ""}${row.oiChangePct.toFixed(1)}% · ${row.elapsedMins}m pace`}
+                >
+                  <span className="w-[5.5rem] shrink-0 truncate font-medium">
+                    {row.symbol}
+                  </span>
+                  <span
+                    className={`w-12 shrink-0 text-right tabular-nums text-[var(--muted)] ${
+                      row.oiChangePct >= 0 ? "text-emerald-600/80" : "text-red-600/80"
+                    }`}
+                  >
+                    {row.oiChangePct >= 0 ? "+" : ""}
+                    {row.oiChangePct.toFixed(1)}
+                  </span>
+                  <div className="relative h-4 min-w-0 flex-1 overflow-hidden rounded bg-[var(--surface)]">
+                    <div
+                      className={`absolute inset-y-0 left-0 rounded transition-all ${
+                        positive ? "bg-emerald-500/80" : "bg-red-500/80"
+                      }`}
+                      style={{ width: `${width}%` }}
+                    />
+                  </div>
+                  <span
+                    className={`w-14 shrink-0 text-right tabular-nums font-medium ${
+                      positive ? "text-emerald-600" : "text-red-600"
+                    }`}
+                  >
+                    {positive ? "+" : ""}
+                    {pct.toFixed(1)}%
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function FoMoversPanel({
   title,
   side,
@@ -914,6 +1244,13 @@ function FoMoversPanel({
 }
 
 function formatVol(v: number): string {
+  if (v >= 1e7) return `${(v / 1e7).toFixed(2)} Cr`;
+  if (v >= 1e5) return `${(v / 1e5).toFixed(2)} L`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)} K`;
+  return String(Math.round(v));
+}
+
+function formatOi(v: number): string {
   if (v >= 1e7) return `${(v / 1e7).toFixed(2)} Cr`;
   if (v >= 1e5) return `${(v / 1e5).toFixed(2)} L`;
   if (v >= 1e3) return `${(v / 1e3).toFixed(1)} K`;

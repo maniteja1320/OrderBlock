@@ -21,6 +21,37 @@ export function computeVwap(candles: Candle[]): number | null {
   return pv / vol;
 }
 
+/** Running session VWAP (resets each IST day) for charting. */
+export function computeVwapSeries(
+  candles: Candle[],
+): Array<{ time: number; value: number }> {
+  const out: Array<{ time: number; value: number }> = [];
+  let pv = 0;
+  let vol = 0;
+  let dayKey: string | null = null;
+
+  for (const c of candles) {
+    const day = new Date(c.time * 1000).toLocaleDateString("en-CA", {
+      timeZone: "Asia/Kolkata",
+    });
+    if (dayKey !== day) {
+      dayKey = day;
+      pv = 0;
+      vol = 0;
+    }
+    const v = c.volume || 0;
+    if (v > 0) {
+      const typical = (c.high + c.low + c.close) / 3;
+      pv += typical * v;
+      vol += v;
+    }
+    if (vol > 0) {
+      out.push({ time: c.time, value: pv / vol });
+    }
+  }
+  return out;
+}
+
 /**
  * OI build-up / covering labels.
  * `changePct` = vs previous close. `intradayPct` = vs today's open.

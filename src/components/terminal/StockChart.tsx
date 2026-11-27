@@ -13,6 +13,7 @@ import {
   type Time,
   type TickMarkFormatter,
 } from "lightweight-charts";
+import { computeVwapSeries } from "@/lib/analytics";
 import type { Candle, LevelMark, OrderBlockZone, SmartMoneyDetail } from "@/lib/types";
 import { KeyLevelPrimitive } from "./KeyLevelPrimitive";
 import { OrderBlockPrimitive } from "./OrderBlockPrimitive";
@@ -22,6 +23,8 @@ interface Props {
   zones: OrderBlockZone[];
   levels: LevelMark[];
   vwap?: number | null;
+  /** Prefers Upstox-derived running VWAP when provided. */
+  vwapSeries?: Array<{ time: number; value: number }>;
   smartMoney?: SmartMoneyDetail | null;
   height?: number;
 }
@@ -84,6 +87,7 @@ export function StockChart({
   zones,
   levels,
   vwap = null,
+  vwapSeries: vwapSeriesProp,
   smartMoney = null,
   height = 360,
 }: Props) {
@@ -130,7 +134,22 @@ export function StockChart({
       wickDownColor: "#ef4444",
     });
 
-    const data: CandlestickData<Time>[] = candles.map((c) => ({
+    // Keep only finite, ordered session bars — drops bad ticks that blow the scale.
+    const sorted = [...candles]
+      .filter(
+        (c) =>
+          Number.isFinite(c.time) &&
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.high) &&
+          Number.isFinite(c.low) &&
+          Number.isFinite(c.close) &&
+          c.high >= c.low &&
+          c.high > 0 &&
+          c.high < c.close * 20, // reject absurd spikes (e.g. paise/time bleed)
+      )
+      .sort((a, b) => a.time - b.time);
+
+    const data: CandlestickData<Time>[] = sorted.map((c) => ({
       time: c.time as Time,
       open: c.open,
       high: c.high,
@@ -138,6 +157,9 @@ export function StockChart({
       close: c.close,
     }));
     series.setData(data);
+
+    const tMin = sorted[0]?.time;
+    const tMax = sorted[sorted.length - 1]?.time;
 
     const obPrimitive = new OrderBlockPrimitive();
     series.attachPrimitive(obPrimitive);
@@ -147,7 +169,36 @@ export function StockChart({
     series.attachPrimitive(keyPrimitive);
     keyPrimitive.setLevels(levels, data);
 
-    if (vwap != null && Number.isFinite(vwap)) {
+    // Session VWAP curve — prefer provided series; clamp to candle time span.
+    const rawVwap =
+      vwapSeriesProp && vwapSeriesProp.length >= 2
+        ? vwapSeriesProp
+        : computeVwapSeries(sorted);
+    const vwapPoints = rawVwap.filter(
+      (p) =>
+        Number.isFinite(p.time) &&
+        Number.isFinite(p.value) &&
+        (tMin == null || p.time >= tMin) &&
+        (tMax == null || p.time <= tMax),
+    );
+    if (vwapPoints.length >= 2) {
+      const vwapLine = chart.addSeries(LineSeries, {
+        color: "#38bdf8",
+        lineWidth: 2,
+        lineStyle: 0,
+        priceLineVisible: false,
+        lastValueVisible: true,
+        crosshairMarkerVisible: true,
+        title: "VWAP",
+      });
+      vwapLine.setData(
+        vwapPoints.map((p) => ({
+          time: p.time as Time,
+          value: p.value,
+        })),
+      );
+    } else if (vwap != null && Number.isFinite(vwap)) {
+      // Fallback when bars lack volume (can't build a curve).
       series.createPriceLine({
         price: vwap,
         color: "#38bdf8",
@@ -187,17 +238,22 @@ export function StockChart({
     }
 
     if (smartMoney?.bars.length) {
-      const volSeries = chart.addSeries(
+      // Volume Trend Delta: signed per-bar delta (buy−sell proxy) instead of raw volume.
+      const deltaBars = smartMoney.bars;
+      const deltaSeries = chart.addSeries(
         HistogramSeries,
         {
           priceFormat: { type: "volume" },
+          priceLineVisible: false,
+          lastValueVisible: true,
+          title: "Δ",
         },
         1,
       );
-      volSeries.setData(
-        smartMoney.bars.map((b) => ({
+      deltaSeries.setData(
+        deltaBars.map((b) => ({
           time: b.time as Time,
-          value: b.volume,
+          value: b.delta,
           color: b.bigPrint
             ? b.delta >= 0
               ? "rgba(34,197,94,0.95)"
@@ -205,10 +261,36 @@ export function StockChart({
             : b.absorption
               ? "rgba(245,158,11,0.85)"
               : b.delta >= 0
-                ? "rgba(34,197,94,0.45)"
-                : "rgba(239,68,68,0.45)",
+                ? "rgba(34,197,94,0.55)"
+                : "rgba(239,68,68,0.55)",
         })),
       );
+
+      // Short SMA of delta = volume-trend bias (accumulation length).
+      const trendLen = 3;
+      const trendPts: Array<{ time: Time; value: number }> = [];
+      let run = 0;
+      for (let i = 0; i < deltaBars.length; i++) {
+        run += deltaBars[i].delta;
+        if (i >= trendLen) run -= deltaBars[i - trendLen].delta;
+        const n = Math.min(i + 1, trendLen);
+        trendPts.push({
+          time: deltaBars[i].time as Time,
+          value: run / n,
+        });
+      }
+      const trendSeries = chart.addSeries(
+        LineSeries,
+        {
+          color: "#38bdf8",
+          lineWidth: 2,
+          priceLineVisible: false,
+          lastValueVisible: true,
+          title: "Δ trend",
+        },
+        1,
+      );
+      trendSeries.setData(trendPts);
 
       const cvdSeries = chart.addSeries(
         LineSeries,
@@ -222,7 +304,7 @@ export function StockChart({
         2,
       );
       cvdSeries.setData(
-        smartMoney.bars.map((b) => ({
+        deltaBars.map((b) => ({
           time: b.time as Time,
           value: b.cvd,
         })),
@@ -234,7 +316,15 @@ export function StockChart({
       panes[2]?.setStretchFactor(0.18);
     }
 
-    chart.timeScale().fitContent();
+    // Fit to session candles only (ignore any stray series times).
+    if (tMin != null && tMax != null && tMax > tMin) {
+      chart.timeScale().setVisibleRange({
+        from: tMin as Time,
+        to: tMax as Time,
+      });
+    } else {
+      chart.timeScale().fitContent();
+    }
 
     const ro = new ResizeObserver(() => {
       if (containerRef.current) {
@@ -249,7 +339,7 @@ export function StockChart({
       series.detachPrimitive(keyPrimitive);
       chart.remove();
     };
-  }, [candles, zones, levels, vwap, smartMoney, height]);
+  }, [candles, zones, levels, vwap, vwapSeriesProp, smartMoney, height]);
 
   const chartH = smartMoney?.bars.length ? Math.max(height, 480) : height;
   return <div ref={containerRef} className="w-full" style={{ height: chartH }} />;
