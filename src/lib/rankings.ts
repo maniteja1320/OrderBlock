@@ -12,9 +12,14 @@ import {
   fetchEquityDayCandles,
   fetchEquityIntradayForChart,
   fetchEquityIntradayForVwap,
+  loadFoEquityDailyCandles,
 } from "./upstox/equityCandles";
 import { loadFoEquityInstruments } from "./upstox/equityInstruments";
-import { fetchEquityQuoteOne } from "./upstox/equityQuotes";
+import {
+  fetchEquityQuoteOne,
+  fetchFoEquityQuotes,
+  type EquityQuote,
+} from "./upstox/equityQuotes";
 import { detectOrderBlocks, buildLevels, todayCandles } from "./orderBlock";
 import { analyzeSmartMoney } from "./smartMoney";
 import {
@@ -41,6 +46,27 @@ import {
   fetchIntraday5m,
   mapPool,
 } from "./yahoo";
+
+function isServerlessRuntime() {
+  return Boolean(
+    process.env.NETLIFY ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.VERCEL,
+  );
+}
+
+/** Avg daily range when full daily history isn't available (Netlify cold path). */
+function estimateAvgDailyMove(eq: EquityQuote): number {
+  const last = Number(eq.last_price ?? 0);
+  const high = Number(eq.ohlc?.high ?? 0);
+  const low = Number(eq.ohlc?.low ?? 0);
+  const session = high > low ? high - low : 0;
+  const yh = Number(eq.year_high ?? 0);
+  const yl = Number(eq.year_low ?? 0);
+  const yearly = yh > yl && yh > 0 ? (yh - yl) / 180 : 0;
+  const fromPrice = last > 0 ? last * 0.012 : 0;
+  return Math.max(session, yearly, fromPrice, 0.01);
+}
 
 const avgMoveCache = new Map<string, { value: number; day: string }>();
 let prevRanks = new Map<string, number>();
@@ -191,9 +217,49 @@ export async function computeRankings(force = false): Promise<RankingsResponse> 
     return rankingsCache.data;
   }
 
-  const quotes = (
-    await mapPool(FO_STOCKS, 20, async (meta) => fetchQuote(meta))
-  ).filter((q): q is StockQuote => Boolean(q));
+  // Netlify hard-caps ~26s. Yahoo×213 overruns → 502. Prefer batched Upstox quotes.
+  let quotes: StockQuote[] = [];
+  const hasUpstox = Boolean(process.env.UPSTOX_ACCESS_TOKEN?.trim());
+
+  if (hasUpstox) {
+    try {
+      const [eqMap, dailyMap] = await Promise.all([
+        fetchFoEquityQuotes(false, force),
+        loadFoEquityDailyCandles({
+          force: false,
+          // Serverless has no durable disk — never start a 213-symbol crawl here.
+          diskOnly: isServerlessRuntime() ? true : false,
+          concurrency: isServerlessRuntime() ? 2 : 6,
+        }),
+      ]);
+
+      quotes = FO_STOCKS.map((meta) => {
+        const eq = eqMap.get(meta.symbol);
+        if (!eq) return null;
+        const daily = dailyMap.get(meta.symbol) ?? [];
+        const avg =
+          daily.length >= 10
+            ? averageDailyMove(daily, 50)
+            : estimateAvgDailyMove(eq);
+        avgMoveCache.set(meta.symbol, { value: avg, day: istDayKey() });
+        return buildQuoteFromEquity(meta, eq, [], avg);
+      }).filter((q): q is StockQuote => Boolean(q));
+    } catch (e) {
+      console.error("Upstox rankings failed, falling back to Yahoo", e);
+    }
+  }
+
+  // Local / no-token / Upstox miss — Yahoo (fine locally; avoid on Netlify if we already have cache).
+  if (!quotes.length) {
+    if (isServerlessRuntime() && rankingsCache) {
+      return rankingsCache.data;
+    }
+    quotes = (
+      await mapPool(FO_STOCKS, isServerlessRuntime() ? 8 : 20, async (meta) =>
+        fetchQuote(meta),
+      )
+    ).filter((q): q is StockQuote => Boolean(q));
+  }
 
   const bullish = toRanked(quotes, "bullish");
   const bearish = toRanked(quotes, "bearish");

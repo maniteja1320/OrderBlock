@@ -32,9 +32,10 @@ export function TerminalClient() {
   }, []);
 
   useEffect(() => {
-    load(true);
+    // Prefer cached path first — force=1 used to blow Netlify's ~26s cap (Yahoo×213).
+    void load(false);
     const id = setInterval(() => {
-      if (isWeekdayMarketHours()) load(false);
+      if (isWeekdayMarketHours()) void load(false);
     }, 60_000);
     return () => clearInterval(id);
   }, [load]);
