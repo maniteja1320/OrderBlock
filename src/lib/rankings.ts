@@ -217,31 +217,70 @@ export async function computeRankings(force = false): Promise<RankingsResponse> 
     return rankingsCache.data;
   }
 
-  // Netlify hard-caps ~26s. Yahoo×213 overruns → 502. Prefer batched Upstox quotes.
+  // Batched Upstox LTP/OHLC (fast on Netlify) + real ~50d avg range for strength.
+  // Avoid Yahoo×213 1m (26s timeout). Rough estimateAvgDailyMove was scrambling boards.
   let quotes: StockQuote[] = [];
   const hasUpstox = Boolean(process.env.UPSTOX_ACCESS_TOKEN?.trim());
+  const day = istDayKey();
 
   if (hasUpstox) {
     try {
-      const [eqMap, dailyMap] = await Promise.all([
-        fetchFoEquityQuotes(false, force),
-        loadFoEquityDailyCandles({
+      const eqMap = await fetchFoEquityQuotes(false, force);
+
+      // Reuse same-day avg-move cache (warm lambdas); fill gaps from Upstox daily.
+      let dailyMap = new Map<string, Candle[]>();
+      const missingAvg = FO_STOCKS.filter((m) => {
+        const hit = avgMoveCache.get(m.symbol);
+        return !(hit && hit.day === day && hit.value > 0);
+      });
+
+      if (missingAvg.length > 0) {
+        // Real 50d avg range (same strength denominator as before). Disk-first, crawl gaps.
+        dailyMap = await loadFoEquityDailyCandles({
           force: false,
-          // Serverless has no durable disk — never start a 213-symbol crawl here.
-          diskOnly: isServerlessRuntime() ? true : false,
-          concurrency: isServerlessRuntime() ? 2 : 6,
-        }),
-      ]);
+          concurrency: isServerlessRuntime() ? 12 : 6,
+          diskOnly: false,
+          symbols: missingAvg.map((m) => m.symbol),
+        });
+      }
+
+      // Yahoo daily only for symbols still missing avg (lighter than 1m×213).
+      const stillMissing = FO_STOCKS.filter((m) => {
+        const hit = avgMoveCache.get(m.symbol);
+        if (hit && hit.day === day && hit.value > 0) return false;
+        const d = dailyMap.get(m.symbol);
+        return !(d && d.length >= 10);
+      });
+      if (stillMissing.length > 0 && stillMissing.length <= FO_STOCKS.length) {
+        await mapPool(
+          stillMissing,
+          isServerlessRuntime() ? 20 : 15,
+          async (meta) => {
+            try {
+              const daily = await fetchDaily(meta.symbol);
+              const value = averageDailyMove(daily, 50);
+              if (value > 0) avgMoveCache.set(meta.symbol, { value, day });
+            } catch {
+              /* ignore */
+            }
+          },
+        );
+      }
 
       quotes = FO_STOCKS.map((meta) => {
         const eq = eqMap.get(meta.symbol);
         if (!eq) return null;
-        const daily = dailyMap.get(meta.symbol) ?? [];
-        const avg =
-          daily.length >= 10
-            ? averageDailyMove(daily, 50)
-            : estimateAvgDailyMove(eq);
-        avgMoveCache.set(meta.symbol, { value: avg, day: istDayKey() });
+        const cached = avgMoveCache.get(meta.symbol);
+        let avg =
+          cached && cached.day === day && cached.value > 0 ? cached.value : 0;
+        if (!(avg > 0)) {
+          const daily = dailyMap.get(meta.symbol) ?? [];
+          avg =
+            daily.length >= 10
+              ? averageDailyMove(daily, 50)
+              : estimateAvgDailyMove(eq);
+          avgMoveCache.set(meta.symbol, { value: avg, day });
+        }
         return buildQuoteFromEquity(meta, eq, [], avg);
       }).filter((q): q is StockQuote => Boolean(q));
     } catch (e) {
@@ -249,7 +288,7 @@ export async function computeRankings(force = false): Promise<RankingsResponse> 
     }
   }
 
-  // Local / no-token / Upstox miss — Yahoo (fine locally; avoid on Netlify if we already have cache).
+  // Local / no-token / Upstox miss — original Yahoo path.
   if (!quotes.length) {
     if (isServerlessRuntime() && rankingsCache) {
       return rankingsCache.data;
