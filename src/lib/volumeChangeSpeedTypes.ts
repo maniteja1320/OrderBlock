@@ -2,11 +2,28 @@
 
 import type { MarketStatus } from "./types";
 
+/** Lookback for volume pace. `day` = full session (existing behaviour). */
+export type VolumeSpeedWindow = "day" | "5" | "15" | "30";
+
+export const VOLUME_SPEED_WINDOWS: readonly VolumeSpeedWindow[] = [
+  "day",
+  "5",
+  "15",
+  "30",
+] as const;
+
+export const VOLUME_SPEED_WINDOW_LABELS: Record<VolumeSpeedWindow, string> = {
+  day: "Whole day",
+  "5": "5 min",
+  "15": "15 min",
+  "30": "30 min",
+};
+
 export interface VolumeChangeSpeedRow {
   symbol: string;
   name: string;
   sector: string;
-  /** Session / daily volume so far */
+  /** Volume used for this window (session total or last N minutes). */
   volume: number;
   /** 20-session avg daily volume */
   sma20: number;
@@ -25,7 +42,10 @@ export interface VolumeChangeSpeedResponse {
   marketStatus: MarketStatus;
   universe: number;
   scanned: number;
+  /** Default / Whole-day rows (same as windows.day). */
   rows: VolumeChangeSpeedRow[];
+  /** All windows computed in one payload — client switches without refetch. */
+  windows: Record<VolumeSpeedWindow, VolumeChangeSpeedRow[]>;
   source: "upstox";
   error?: string;
 }

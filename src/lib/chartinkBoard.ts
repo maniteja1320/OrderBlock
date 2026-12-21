@@ -35,7 +35,10 @@ import {
   seedSessionOpenOi,
   type UpstoxQuote,
 } from "./upstox";
-import { avgVolume20d } from "./upstox/equityCandles";
+import {
+  avgVolume20d,
+  loadFoEquityIntradayCandles,
+} from "./upstox/equityCandles";
 import {
   equityChangePct,
   type EquityQuote,
@@ -43,6 +46,7 @@ import {
 import type {
   VolumeChangeSpeedResponse,
   VolumeChangeSpeedRow,
+  VolumeSpeedWindow,
 } from "./volumeChangeSpeedTypes";
 import type {
   VolumeIncreaseResponse,
@@ -53,6 +57,84 @@ export type { ChartinkBoardResponse } from "./chartinkBoardTypes";
 
 let boardCache: { at: number; data: ChartinkBoardResponse } | null = null;
 const BOARD_CACHE_MS = 20_000;
+let sessionWarmInflight: Promise<void> | null = null;
+
+function emptyVolumeWindows(): Record<VolumeSpeedWindow, VolumeChangeSpeedRow[]> {
+  return { day: [], "5": [], "15": [], "30": [] };
+}
+
+/** Warm 5m disk cache in the background — never block Chartink. */
+function scheduleSessionWarm(sessionDate: string) {
+  if (sessionWarmInflight) return;
+  sessionWarmInflight = loadFoEquityIntradayCandles({
+    interval: "5minute",
+    sessionDate,
+    force: false,
+    concurrency: 12,
+    diskOnly: false,
+  })
+    .then(() => undefined)
+    .catch((err) => {
+      console.error("Chartink 5m session warm failed", err);
+    })
+    .finally(() => {
+      sessionWarmInflight = null;
+    });
+}
+
+/**
+ * Sum 5m bar volume in the last `windowMins` of the session day.
+ * Early session: uses min(window, elapsed so far).
+ */
+function volumeInLastMinutes(
+  candles: Candle[],
+  windowMins: number,
+  sessionDate: string,
+): { volume: number; elapsedMins: number } | null {
+  const dayBars = candles
+    .filter((c) => {
+      const d = new Date(c.time * 1000).toLocaleDateString("en-CA", {
+        timeZone: "Asia/Kolkata",
+      });
+      return d === sessionDate;
+    })
+    .sort((a, b) => a.time - b.time);
+  if (!dayBars.length) return null;
+
+  const sessionElapsed = sessionElapsedMinutes();
+  const elapsedMins = Math.min(windowMins, Math.max(1, sessionElapsed));
+  const lastBar = dayBars[dayBars.length - 1];
+  const cutoff = lastBar.time - elapsedMins * 60;
+
+  let volume = 0;
+  for (const c of dayBars) {
+    if (c.time >= cutoff) volume += c.volume || 0;
+  }
+  if (!(volume > 0)) return null;
+  return { volume, elapsedMins };
+}
+
+function speedRowsForVolume(
+  volume: number,
+  elapsedMins: number,
+  sma20: number,
+  meta: (typeof FO_STOCKS)[number],
+): VolumeChangeSpeedRow | null {
+  const frac = elapsedMins / NSE_SESSION_MINUTES;
+  if (!(volume > 0) || !(frac > 0) || !(sma20 > 0)) return null;
+  const paceVol = volume / frac;
+  const speedPct = ((paceVol - sma20) / sma20) * 100;
+  if (!Number.isFinite(speedPct)) return null;
+  return {
+    symbol: meta.symbol,
+    name: meta.name,
+    sector: meta.sector,
+    volume,
+    sma20,
+    elapsedMins,
+    speedPct,
+  };
+}
 
 function emptyTokenError(msg: string) {
   return {
@@ -151,45 +233,62 @@ function buildVolumeIncrease(
 /**
  * Volume change speed: how fast volume is printing vs a typical full-day pace.
  * speedPct = (volume / (elapsed/375) / SMA20 − 1) × 100
+ *
+ * Windows:
+ * - day: session volume so far (quote / daily bar) — existing behaviour
+ * - 5 / 15 / 30: volume from last N minutes of 5m bars, same pace formula
  */
 function buildVolumeChangeSpeed(
   quotes: Map<string, EquityQuote>,
   dailyMap: Map<string, Candle[]>,
   istDate: string,
+  sessionMap: Map<string, Candle[]>,
 ): VolumeChangeSpeedResponse {
-  const elapsedMins = sessionElapsedMinutes();
-  const frac = elapsedMins / NSE_SESSION_MINUTES;
-  const rows: VolumeChangeSpeedRow[] = [];
+  const dayElapsed = sessionElapsedMinutes();
+  const windows = emptyVolumeWindows();
+
   for (const meta of FO_STOCKS) {
     const daily = dailyMap.get(meta.symbol);
     if (!daily?.length) continue;
     const sma20 = avgVolume20d(daily, istDate);
     if (sma20 == null || !(sma20 > 0)) continue;
+
     const q = quotes.get(meta.symbol);
     const quoteVol = Number(q?.volume ?? 0);
     const candleVol = todayVolumeFromDaily(daily, istDate) ?? 0;
-    const volume = quoteVol > 0 ? quoteVol : candleVol;
-    if (!(volume > 0) || !(frac > 0)) continue;
-    const paceVol = volume / frac;
-    const speedPct = ((paceVol - sma20) / sma20) * 100;
-    if (!Number.isFinite(speedPct)) continue;
-    rows.push({
-      symbol: meta.symbol,
-      name: meta.name,
-      sector: meta.sector,
-      volume,
-      sma20,
-      elapsedMins,
-      speedPct,
-    });
+    const dayVolume = quoteVol > 0 ? quoteVol : candleVol;
+    const dayRow = speedRowsForVolume(dayVolume, dayElapsed, sma20, meta);
+    if (dayRow) windows.day.push(dayRow);
+
+    const session = sessionMap.get(meta.symbol) ?? [];
+    for (const [key, mins] of [
+      ["5", 5],
+      ["15", 15],
+      ["30", 30],
+    ] as const) {
+      const slice = volumeInLastMinutes(session, mins, istDate);
+      if (!slice) continue;
+      const row = speedRowsForVolume(
+        slice.volume,
+        slice.elapsedMins,
+        sma20,
+        meta,
+      );
+      if (row) windows[key].push(row);
+    }
   }
-  rows.sort((a, b) => b.speedPct - a.speedPct);
+
+  for (const key of Object.keys(windows) as VolumeSpeedWindow[]) {
+    windows[key].sort((a, b) => b.speedPct - a.speedPct);
+  }
+
   return {
     updatedAt: new Date().toISOString(),
     marketStatus: getMarketStatus(),
     universe: FO_STOCKS.length,
-    scanned: rows.length,
-    rows,
+    scanned: windows.day.length,
+    rows: windows.day,
+    windows,
     source: "upstox",
   };
 }
@@ -432,7 +531,11 @@ function emptyBoard(msg: string): ChartinkBoardResponse {
       source: "upstox",
     },
     volumeIncrease: { ...base, rows: [] },
-    volumeChangeSpeed: { ...base, rows: [] },
+    volumeChangeSpeed: {
+      ...base,
+      rows: [],
+      windows: emptyVolumeWindows(),
+    },
     oiOptionsStocks: { ...base, rows: [] },
     oiChangeSpeed: { ...base, rows: [] },
     foGainers: { ...base, rows: [] },
@@ -472,11 +575,25 @@ export async function computeChartinkBoard(
     const snap = snapshot ?? (await loadFoMarketSnapshot(force));
     const { quotes, dailyMap, updatedAt } = snap;
 
+    // 5m bars disk-only for 5/15/30 windows; warm Upstox in the background.
+    const sessionMap = await loadFoEquityIntradayCandles({
+      interval: "5minute",
+      sessionDate: istDate,
+      force: false,
+      diskOnly: true,
+    });
+    if (sessionMap.size < 80) scheduleSessionWarm(istDate);
+
     const data: ChartinkBoardResponse = {
       updatedAt,
       bullVsBear: buildBullVsBear(quotes),
       volumeIncrease: buildVolumeIncrease(quotes, dailyMap, istDate),
-      volumeChangeSpeed: buildVolumeChangeSpeed(quotes, dailyMap, istDate),
+      volumeChangeSpeed: buildVolumeChangeSpeed(
+        quotes,
+        dailyMap,
+        istDate,
+        sessionMap,
+      ),
       oiOptionsStocks: buildOiOptions(quotes),
       // Filled by /api/chartink/oi-speed in parallel on the client.
       oiChangeSpeed: {
