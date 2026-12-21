@@ -9,7 +9,14 @@ import type { NarrowCprResponse } from "@/lib/narrowCprTypes";
 import type { Near52WeekHighResponse } from "@/lib/near52WeekHighTypes";
 import type { OiChangeSpeedResponse } from "@/lib/oiChangeSpeedTypes";
 import type { OiOptionsStocksResponse } from "@/lib/oiOptionsStocksTypes";
-import type { VolumeChangeSpeedResponse } from "@/lib/volumeChangeSpeedTypes";
+import type {
+  VolumeChangeSpeedResponse,
+  VolumeSpeedWindow,
+} from "@/lib/volumeChangeSpeedTypes";
+import {
+  VOLUME_SPEED_WINDOW_LABELS,
+  VOLUME_SPEED_WINDOWS,
+} from "@/lib/volumeChangeSpeedTypes";
 import type { VolumeIncreaseResponse } from "@/lib/volumeIncreaseTypes";
 
 export function ChartinkClient() {
@@ -475,9 +482,16 @@ function VolumeChangeSpeedPanel({
   loading: boolean;
   error: string | null;
 }) {
+  const [windowKey, setWindowKey] = useState<VolumeSpeedWindow>("day");
+
+  const windowRows = useMemo(() => {
+    if (!data) return [];
+    return data.windows?.[windowKey] ?? (windowKey === "day" ? data.rows : []);
+  }, [data, windowKey]);
+
   const topRows = useMemo(
-    () => (data?.rows ?? []).slice(0, VOL_VISIBLE),
-    [data],
+    () => windowRows.slice(0, VOL_VISIBLE),
+    [windowRows],
   );
   const maxAbs = useMemo(() => {
     let m = 1;
@@ -488,15 +502,38 @@ function VolumeChangeSpeedPanel({
     return m;
   }, [topRows]);
   const elapsed = topRows[0]?.elapsedMins;
+  const windowLabel = VOLUME_SPEED_WINDOW_LABELS[windowKey];
+  const paceHint =
+    windowKey === "day"
+      ? "(Vol ÷ session-elapsed) / SMA20 − 1 × 100"
+      : `(Last ${windowKey}m vol ÷ ${windowKey}/375) / SMA20 − 1 × 100`;
 
   return (
     <section className="flex h-full min-h-0 flex-col rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5">
       <div className="mb-3 min-h-[4.25rem]">
-        <h2 className="text-base font-semibold tracking-tight">
-          Volume change speed
-        </h2>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <h2 className="text-base font-semibold tracking-tight">
+            Volume change speed
+          </h2>
+          <label className="flex items-center gap-1.5 text-xs text-[var(--muted)]">
+            <span className="sr-only">Lookback window</span>
+            <select
+              value={windowKey}
+              onChange={(e) =>
+                setWindowKey(e.target.value as VolumeSpeedWindow)
+              }
+              className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--fg)]"
+            >
+              {VOLUME_SPEED_WINDOWS.map((w) => (
+                <option key={w} value={w}>
+                  {VOLUME_SPEED_WINDOW_LABELS[w]}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
         <p className="mt-0.5 text-xs text-[var(--muted)]">
-          (Vol ÷ session-elapsed) / SMA20 − 1 × 100 · F&amp;O only
+          {paceHint} · F&amp;O only
           {data?.updatedAt && (
             <>
               {" · "}
@@ -511,8 +548,8 @@ function VolumeChangeSpeedPanel({
         </p>
         {data && (
           <p className="mt-1 text-[11px] text-[var(--muted)]">
-            Top {topRows.length}
-            {elapsed != null ? ` · ${elapsed}m elapsed` : ""}
+            {windowLabel} · Top {topRows.length}
+            {elapsed != null ? ` · ${elapsed}m pace` : ""}
             {data.marketStatus?.label ? ` · ${data.marketStatus.label}` : ""}
             {loading ? " · updating…" : ""}
           </p>
@@ -527,7 +564,9 @@ function VolumeChangeSpeedPanel({
 
       {topRows.length === 0 && !loading ? (
         <p className="py-12 text-center text-sm text-[var(--muted)]">
-          No volume-speed rows yet
+          {windowKey === "day"
+            ? "No volume-speed rows yet"
+            : `No ${windowLabel} volume yet — wait for 5m bars to warm, then Refresh`}
         </p>
       ) : loading && topRows.length === 0 ? (
         <p className="py-12 text-center text-sm text-[var(--muted)]">
@@ -568,7 +607,7 @@ function VolumeChangeSpeedPanel({
                     height: VOL_ROW_H,
                     marginBottom: i === topRows.length - 1 ? 0 : VOL_ROW_GAP,
                   }}
-                  title={`${row.name} · vol ${formatVol(row.volume)} · SMA20 ${formatVol(row.sma20)} · ${row.elapsedMins}m pace`}
+                  title={`${row.name} · vol ${formatVol(row.volume)} · SMA20 ${formatVol(row.sma20)} · ${row.elapsedMins}m pace · ${windowLabel}`}
                 >
                   <span className="w-[5.5rem] shrink-0 truncate font-medium">
                     {row.symbol}
