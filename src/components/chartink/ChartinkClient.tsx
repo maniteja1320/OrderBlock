@@ -566,7 +566,7 @@ function VolumeChangeSpeedPanel({
         <p className="py-12 text-center text-sm text-[var(--muted)]">
           {windowKey === "day"
             ? "No volume-speed rows yet"
-            : `No ${windowLabel} volume yet — wait for 5m bars to warm, then Refresh`}
+            : `No ${windowLabel} volume yet — loading 5m bars (first fill can take a minute). Hit Refresh once it finishes.`}
         </p>
       ) : loading && topRows.length === 0 ? (
         <p className="py-12 text-center text-sm text-[var(--muted)]">
