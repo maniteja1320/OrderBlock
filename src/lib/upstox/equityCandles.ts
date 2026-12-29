@@ -395,12 +395,18 @@ export async function loadFoEquityIntradayCandles(opts: {
    * Live Market Data uses this so ranking isn't blocked on a full 5m warm.
    */
   diskOnly?: boolean;
+  /**
+   * Stop starting new Upstox fetches after this many ms (in-flight finish).
+   * Partial maps are merged onto disk so serverless can accumulate across hits.
+   */
+  budgetMs?: number;
 }): Promise<Map<string, Candle[]>> {
   const interval = opts.interval ?? "5minute";
   const sessionDate = opts.sessionDate ?? istDayKey();
   const force = opts.force ?? false;
   const concurrency = opts.concurrency ?? 2;
   const diskOnly = opts.diskOnly ?? false;
+  const budgetMs = opts.budgetMs;
   const equities = await loadFoEquityInstruments(false);
   const wanted = opts.symbols?.map((s) => s.toUpperCase()) ?? [
     ...equities.keys(),
@@ -414,29 +420,36 @@ export async function loadFoEquityIntradayCandles(opts: {
     Array<[number, number, number, number, number, number]>
   >;
 
-  const readDisk = async (): Promise<Map<string, Candle[]> | null> => {
+  const rowsToCandles = (
+    rows: Array<[number, number, number, number, number, number]>,
+  ): Candle[] =>
+    rows.map(([time, open, high, low, close, volume]) => ({
+      time,
+      open,
+      high,
+      low,
+      close,
+      volume,
+    }));
+
+  const readDiskRaw = async (): Promise<DiskShape | null> => {
     try {
-      const raw = JSON.parse(await readFile(diskPath, "utf8")) as DiskShape;
-      const map = new Map<string, Candle[]>();
-      for (const sym of wanted) {
-        const rows = raw[sym];
-        if (!rows?.length) continue;
-        map.set(
-          sym,
-          rows.map(([time, open, high, low, close, volume]) => ({
-            time,
-            open,
-            high,
-            low,
-            close,
-            volume,
-          })),
-        );
-      }
-      return map;
+      return JSON.parse(await readFile(diskPath, "utf8")) as DiskShape;
     } catch {
       return null;
     }
+  };
+
+  const readDisk = async (): Promise<Map<string, Candle[]> | null> => {
+    const raw = await readDiskRaw();
+    if (!raw) return null;
+    const map = new Map<string, Candle[]>();
+    for (const sym of wanted) {
+      const rows = raw[sym];
+      if (!rows?.length) continue;
+      map.set(sym, rowsToCandles(rows));
+    }
+    return map;
   };
 
   if (!force) {
@@ -449,6 +462,7 @@ export async function loadFoEquityIntradayCandles(opts: {
     return (await readDisk()) ?? new Map();
   }
 
+  const priorRaw = (await readDiskRaw()) ?? {};
   const jobs = wanted
     .map((symbol) => {
       const eq = equities.get(symbol);
@@ -456,7 +470,11 @@ export async function loadFoEquityIntradayCandles(opts: {
     })
     .filter(Boolean) as Array<{ symbol: string; instrumentKey: string }>;
 
+  const started = Date.now();
   const results = await mapPool(jobs, concurrency, async (job, i) => {
+    if (budgetMs != null && Date.now() - started >= budgetMs) {
+      return { symbol: job.symbol, bars: [] as Candle[] };
+    }
     // Light pacing so Upstox doesn't throttle; concurrency handles throughput.
     if (i > 0 && i % concurrency === 0) await sleep(80);
     const bars = await fetchMinuteCandles(
@@ -467,11 +485,10 @@ export async function loadFoEquityIntradayCandles(opts: {
     return { symbol: job.symbol, bars };
   });
 
-  const map = new Map<string, Candle[]>();
-  const disk: DiskShape = {};
+  // Merge onto prior disk so a budgeted / partial warm doesn't wipe symbols.
+  const disk: DiskShape = { ...priorRaw };
   for (const r of results) {
     if (!r.bars.length) continue;
-    map.set(r.symbol, r.bars);
     disk[r.symbol] = r.bars.map((c) => [
       c.time,
       c.open,
@@ -482,11 +499,18 @@ export async function loadFoEquityIntradayCandles(opts: {
     ]);
   }
 
+  const map = new Map<string, Candle[]>();
+  for (const sym of wanted) {
+    const rows = disk[sym];
+    if (!rows?.length) continue;
+    map.set(sym, rowsToCandles(rows));
+  }
+
   try {
     await mkdir(dir, { recursive: true });
     await writeFile(diskPath, JSON.stringify(disk), "utf8");
   } catch {
-    /* non-fatal */
+    /* non-fatal — serverless FS is often ephemeral */
   }
 
   return map;
