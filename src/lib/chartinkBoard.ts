@@ -142,7 +142,10 @@ function scheduleSessionWarm(sessionDate: string) {
 /**
  * 5m bars for short volume-speed windows.
  * Prefer memory (incl. stale) → disk → live Upstox.
- * Serverless: await a budgeted fill when empty; SWR when memory already warm.
+ *
+ * Never await a live crawl on serverless inside the main board — that stacked
+ * on top of the quote/daily snapshot and blew Netlify's ~26s limit, 500ing
+ * every Chartink panel. Background warm + SWR / client keep-last-good instead.
  */
 async function loadSessionBarsForVolumeSpeed(
   sessionDate: string,
@@ -158,45 +161,29 @@ async function loadSessionBarsForVolumeSpeed(
 
   if (!force && memFresh) return mem!.map;
 
-  let map = await loadFoEquityIntradayCandles({
-    interval: "5minute",
-    sessionDate,
-    force: false,
-    diskOnly: true,
-  });
+  let map = new Map<string, Candle[]>();
+  try {
+    map = await loadFoEquityIntradayCandles({
+      interval: "5minute",
+      sessionDate,
+      force: false,
+      diskOnly: true,
+    });
+  } catch (err) {
+    console.error("Chartink 5m disk read failed", err);
+  }
   if (memStale) map = mergeSessionMaps(mem!.map, map);
   rememberSessionBars(sessionDate, map);
 
   if (map.size >= 80 && !force) {
-    // Refresh in the background once TTL expires (ephemeral disk often empty).
     if (!memFresh) scheduleSessionWarm(sessionDate);
     return map;
   }
 
+  // Serverless: return whatever we have (possibly empty shorts) and warm async.
+  // Awaiting Upstox here was timing out the entire Chartink board.
   if (isServerlessRuntime()) {
-    // Usable stale/partial: never blank the UI waiting on a full crawl.
-    if (map.size > 0 && !force) {
-      scheduleSessionWarm(sessionDate);
-      return map;
-    }
-    // Cold empty instance: await a budgeted live fill (fire-and-forget dies
-    // when the function freezes after the HTTP response).
-    if (sessionWarmInflight) {
-      const warmed = await sessionWarmInflight;
-      map = mergeSessionMaps(map, warmed);
-      rememberSessionBars(sessionDate, map);
-      return map;
-    }
-    map = await loadFoEquityIntradayCandles({
-      interval: "5minute",
-      sessionDate,
-      force: true,
-      concurrency: 12,
-      diskOnly: false,
-      budgetMs: SERVERLESS_SESSION_BUDGET_MS,
-    });
-    rememberSessionBars(sessionDate, map);
-    if (map.size < 80) scheduleSessionWarm(sessionDate);
+    scheduleSessionWarm(sessionDate);
     return map;
   }
 
@@ -208,13 +195,17 @@ async function loadSessionBarsForVolumeSpeed(
     return map;
   }
 
-  map = await loadFoEquityIntradayCandles({
-    interval: "5minute",
-    sessionDate,
-    force: true,
-    concurrency: 16,
-    diskOnly: false,
-  });
+  try {
+    map = await loadFoEquityIntradayCandles({
+      interval: "5minute",
+      sessionDate,
+      force: true,
+      concurrency: 16,
+      diskOnly: false,
+    });
+  } catch (err) {
+    console.error("Chartink 5m live fill failed", err);
+  }
   rememberSessionBars(sessionDate, map);
   return map;
 }
@@ -712,8 +703,14 @@ export async function computeChartinkBoard(
     const snap = snapshot ?? (await loadFoMarketSnapshot(force));
     const { quotes, dailyMap, updatedAt } = snap;
 
-    // 5m bars needed for 5/15/30 windows (day window still works off quotes alone).
-    const sessionMap = await loadSessionBarsForVolumeSpeed(istDate, force);
+    // 5m bars for 5/15/30 only — must not block or fail the cash boards.
+    let sessionMap = new Map<string, Candle[]>();
+    try {
+      sessionMap = await loadSessionBarsForVolumeSpeed(istDate, force);
+    } catch (err) {
+      console.error("Chartink session bars skipped", err);
+      scheduleSessionWarm(istDate);
+    }
 
     let volumeChangeSpeed = buildVolumeChangeSpeed(
       quotes,
@@ -772,8 +769,8 @@ export async function computeChartinkBoard(
     return data;
   } catch (e) {
     const msg = e instanceof Error ? e.message : "Chartink board failed";
+    // Don't cache hard failures — next poll should retry the snapshot.
     const data = emptyBoard(msg);
-    boardCache = { at: now, data };
     return data;
   }
 }
