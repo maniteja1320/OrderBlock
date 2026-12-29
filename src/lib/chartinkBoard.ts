@@ -57,29 +57,108 @@ export type { ChartinkBoardResponse } from "./chartinkBoardTypes";
 
 let boardCache: { at: number; data: ChartinkBoardResponse } | null = null;
 const BOARD_CACHE_MS = 20_000;
-let sessionWarmInflight: Promise<void> | null = null;
+let sessionWarmInflight: Promise<Map<string, Candle[]>> | null = null;
+/** In-memory 5m bars for short volume-speed windows (survives empty disk). */
+let sessionBarsCache: {
+  day: string;
+  at: number;
+  map: Map<string, Candle[]>;
+} | null = null;
+const SESSION_BARS_TTL_MS = 180_000;
+
+function isServerlessRuntime() {
+  return Boolean(
+    process.env.NETLIFY ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.VERCEL,
+  );
+}
 
 function emptyVolumeWindows(): Record<VolumeSpeedWindow, VolumeChangeSpeedRow[]> {
   return { day: [], "5": [], "15": [], "30": [] };
 }
 
-/** Warm 5m disk cache in the background — never block Chartink. */
+function rememberSessionBars(day: string, map: Map<string, Candle[]>) {
+  if (map.size > 0) {
+    sessionBarsCache = { day, at: Date.now(), map };
+  }
+}
+
+/** Background refresh after a thin disk hit — invalidates board cache when ready. */
 function scheduleSessionWarm(sessionDate: string) {
   if (sessionWarmInflight) return;
   sessionWarmInflight = loadFoEquityIntradayCandles({
     interval: "5minute",
     sessionDate,
-    force: false,
-    concurrency: 12,
+    force: true,
+    concurrency: isServerlessRuntime() ? 8 : 16,
     diskOnly: false,
   })
-    .then(() => undefined)
+    .then((map) => {
+      rememberSessionBars(sessionDate, map);
+      // Drop board cache so the next poll/refresh picks up 5/15/30 rows.
+      if (map.size > 0) boardCache = null;
+      return map;
+    })
     .catch((err) => {
       console.error("Chartink 5m session warm failed", err);
+      return new Map<string, Candle[]>();
     })
     .finally(() => {
       sessionWarmInflight = null;
     });
+}
+
+/**
+ * 5m bars for short volume-speed windows.
+ * Prefer memory → disk → live Upstox (awaited locally; background on serverless).
+ */
+async function loadSessionBarsForVolumeSpeed(
+  sessionDate: string,
+  force = false,
+): Promise<Map<string, Candle[]>> {
+  if (
+    !force &&
+    sessionBarsCache?.day === sessionDate &&
+    sessionBarsCache.map.size >= 80 &&
+    Date.now() - sessionBarsCache.at < SESSION_BARS_TTL_MS
+  ) {
+    return sessionBarsCache.map;
+  }
+
+  let map = await loadFoEquityIntradayCandles({
+    interval: "5minute",
+    sessionDate,
+    force: false,
+    diskOnly: true,
+  });
+  rememberSessionBars(sessionDate, map);
+
+  if (map.size >= 80 && !force) return map;
+
+  // Serverless: don't block the board on a multi-minute crawl.
+  if (isServerlessRuntime()) {
+    scheduleSessionWarm(sessionDate);
+    return map;
+  }
+
+  // Local / long-running: await live fill so 5/15/30 aren't stuck empty.
+  if (sessionWarmInflight) {
+    const warmed = await sessionWarmInflight;
+    if (warmed.size > map.size) map = warmed;
+    rememberSessionBars(sessionDate, map);
+    return map;
+  }
+
+  map = await loadFoEquityIntradayCandles({
+    interval: "5minute",
+    sessionDate,
+    force: true,
+    concurrency: 16,
+    diskOnly: false,
+  });
+  rememberSessionBars(sessionDate, map);
+  return map;
 }
 
 /**
@@ -575,25 +654,21 @@ export async function computeChartinkBoard(
     const snap = snapshot ?? (await loadFoMarketSnapshot(force));
     const { quotes, dailyMap, updatedAt } = snap;
 
-    // 5m bars disk-only for 5/15/30 windows; warm Upstox in the background.
-    const sessionMap = await loadFoEquityIntradayCandles({
-      interval: "5minute",
-      sessionDate: istDate,
-      force: false,
-      diskOnly: true,
-    });
-    if (sessionMap.size < 80) scheduleSessionWarm(istDate);
+    // 5m bars needed for 5/15/30 windows (day window still works off quotes alone).
+    const sessionMap = await loadSessionBarsForVolumeSpeed(istDate, force);
+
+    const volumeChangeSpeed = buildVolumeChangeSpeed(
+      quotes,
+      dailyMap,
+      istDate,
+      sessionMap,
+    );
 
     const data: ChartinkBoardResponse = {
       updatedAt,
       bullVsBear: buildBullVsBear(quotes),
       volumeIncrease: buildVolumeIncrease(quotes, dailyMap, istDate),
-      volumeChangeSpeed: buildVolumeChangeSpeed(
-        quotes,
-        dailyMap,
-        istDate,
-        sessionMap,
-      ),
+      volumeChangeSpeed,
       oiOptionsStocks: buildOiOptions(quotes),
       // Filled by /api/chartink/oi-speed in parallel on the client.
       oiChangeSpeed: {
@@ -609,7 +684,14 @@ export async function computeChartinkBoard(
       narrowCpr: buildNarrowCpr(quotes, dailyMap, istDate),
       near52WeekHigh: buildNear52(quotes),
     };
-    boardCache = { at: now, data };
+    // Don't cache an empty short-window board while 5m bars are still missing.
+    const shortReady = volumeChangeSpeed.windows["5"].length > 0;
+    if (shortReady || sessionMap.size >= 80) {
+      boardCache = { at: now, data };
+    } else {
+      boardCache = null;
+      scheduleSessionWarm(istDate);
+    }
     return data;
   } catch (e) {
     const msg = e instanceof Error ? e.message : "Chartink board failed";
