@@ -69,7 +69,23 @@ export function ChartinkClient() {
       const json = await boardP;
       setBullBear(json.bullVsBear);
       setVolume(json.volumeIncrease);
-      setVolumeSpeed(json.volumeChangeSpeed);
+      // Keep last good 5/15/30 rows when a cold serverless instance returns empty.
+      setVolumeSpeed((prev) => {
+        const next = json.volumeChangeSpeed;
+        if (!next) return prev;
+        const nextShort = next.windows?.["5"]?.length ?? 0;
+        const prevShort = prev?.windows?.["5"]?.length ?? 0;
+        if (nextShort > 0 || prevShort === 0) return next;
+        return {
+          ...next,
+          windows: {
+            ...next.windows,
+            "5": prev!.windows["5"],
+            "15": prev!.windows["15"],
+            "30": prev!.windows["30"],
+          },
+        };
+      });
       setOiStocks(json.oiOptionsStocks);
       setGainers(json.foGainers);
       setLosers(json.foLosers);

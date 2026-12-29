@@ -64,7 +64,12 @@ let sessionBarsCache: {
   at: number;
   map: Map<string, Candle[]>;
 } | null = null;
+/** Fresh enough to skip Upstox; stale entries are still served (SWR). */
 const SESSION_BARS_TTL_MS = 180_000;
+/** Keep serving memory this long even when ephemeral disk is gone (Netlify). */
+const SESSION_BARS_STALE_MS = 45 * 60_000;
+/** Leave headroom under Netlify's ~26s function timeout for the rest of the board. */
+const SERVERLESS_SESSION_BUDGET_MS = 12_000;
 
 function isServerlessRuntime() {
   return Boolean(
@@ -79,9 +84,32 @@ function emptyVolumeWindows(): Record<VolumeSpeedWindow, VolumeChangeSpeedRow[]>
 }
 
 function rememberSessionBars(day: string, map: Map<string, Candle[]>) {
-  if (map.size > 0) {
-    sessionBarsCache = { day, at: Date.now(), map };
+  if (map.size === 0) return;
+  // Prefer the larger map so a thin disk read never shrinks a warm memory cache.
+  if (
+    sessionBarsCache?.day === day &&
+    sessionBarsCache.map.size > map.size
+  ) {
+    sessionBarsCache = { ...sessionBarsCache, at: Date.now() };
+    return;
   }
+  sessionBarsCache = { day, at: Date.now(), map };
+}
+
+function mergeSessionMaps(
+  a: Map<string, Candle[]>,
+  b: Map<string, Candle[]>,
+): Map<string, Candle[]> {
+  if (a.size === 0) return b;
+  if (b.size === 0) return a;
+  if (b.size >= a.size) {
+    const out = new Map(b);
+    for (const [k, v] of a) if (!out.has(k) && v.length) out.set(k, v);
+    return out;
+  }
+  const out = new Map(a);
+  for (const [k, v] of b) if (!out.has(k) && v.length) out.set(k, v);
+  return out;
 }
 
 /** Background refresh after a thin disk hit — invalidates board cache when ready. */
@@ -91,14 +119,16 @@ function scheduleSessionWarm(sessionDate: string) {
     interval: "5minute",
     sessionDate,
     force: true,
-    concurrency: isServerlessRuntime() ? 8 : 16,
+    concurrency: isServerlessRuntime() ? 12 : 16,
     diskOnly: false,
+    budgetMs: isServerlessRuntime() ? SERVERLESS_SESSION_BUDGET_MS : undefined,
   })
     .then((map) => {
-      rememberSessionBars(sessionDate, map);
+      const merged = mergeSessionMaps(sessionBarsCache?.map ?? new Map(), map);
+      rememberSessionBars(sessionDate, merged);
       // Drop board cache so the next poll/refresh picks up 5/15/30 rows.
-      if (map.size > 0) boardCache = null;
-      return map;
+      if (merged.size > 0) boardCache = null;
+      return merged;
     })
     .catch((err) => {
       console.error("Chartink 5m session warm failed", err);
@@ -111,20 +141,22 @@ function scheduleSessionWarm(sessionDate: string) {
 
 /**
  * 5m bars for short volume-speed windows.
- * Prefer memory → disk → live Upstox (awaited locally; background on serverless).
+ * Prefer memory (incl. stale) → disk → live Upstox.
+ * Serverless: await a budgeted fill when empty; SWR when memory already warm.
  */
 async function loadSessionBarsForVolumeSpeed(
   sessionDate: string,
   force = false,
 ): Promise<Map<string, Candle[]>> {
-  if (
-    !force &&
-    sessionBarsCache?.day === sessionDate &&
-    sessionBarsCache.map.size >= 80 &&
-    Date.now() - sessionBarsCache.at < SESSION_BARS_TTL_MS
-  ) {
-    return sessionBarsCache.map;
-  }
+  const mem =
+    sessionBarsCache?.day === sessionDate ? sessionBarsCache : null;
+  const memAge = mem ? Date.now() - mem.at : Number.POSITIVE_INFINITY;
+  const memFresh =
+    !!mem && mem.map.size >= 80 && memAge < SESSION_BARS_TTL_MS;
+  const memStale =
+    !!mem && mem.map.size > 0 && memAge < SESSION_BARS_STALE_MS;
+
+  if (!force && memFresh) return mem!.map;
 
   let map = await loadFoEquityIntradayCandles({
     interval: "5minute",
@@ -132,13 +164,39 @@ async function loadSessionBarsForVolumeSpeed(
     force: false,
     diskOnly: true,
   });
+  if (memStale) map = mergeSessionMaps(mem!.map, map);
   rememberSessionBars(sessionDate, map);
 
-  if (map.size >= 80 && !force) return map;
+  if (map.size >= 80 && !force) {
+    // Refresh in the background once TTL expires (ephemeral disk often empty).
+    if (!memFresh) scheduleSessionWarm(sessionDate);
+    return map;
+  }
 
-  // Serverless: don't block the board on a multi-minute crawl.
   if (isServerlessRuntime()) {
-    scheduleSessionWarm(sessionDate);
+    // Usable stale/partial: never blank the UI waiting on a full crawl.
+    if (map.size > 0 && !force) {
+      scheduleSessionWarm(sessionDate);
+      return map;
+    }
+    // Cold empty instance: await a budgeted live fill (fire-and-forget dies
+    // when the function freezes after the HTTP response).
+    if (sessionWarmInflight) {
+      const warmed = await sessionWarmInflight;
+      map = mergeSessionMaps(map, warmed);
+      rememberSessionBars(sessionDate, map);
+      return map;
+    }
+    map = await loadFoEquityIntradayCandles({
+      interval: "5minute",
+      sessionDate,
+      force: true,
+      concurrency: 12,
+      diskOnly: false,
+      budgetMs: SERVERLESS_SESSION_BUDGET_MS,
+    });
+    rememberSessionBars(sessionDate, map);
+    if (map.size < 80) scheduleSessionWarm(sessionDate);
     return map;
   }
 
@@ -657,12 +715,31 @@ export async function computeChartinkBoard(
     // 5m bars needed for 5/15/30 windows (day window still works off quotes alone).
     const sessionMap = await loadSessionBarsForVolumeSpeed(istDate, force);
 
-    const volumeChangeSpeed = buildVolumeChangeSpeed(
+    let volumeChangeSpeed = buildVolumeChangeSpeed(
       quotes,
       dailyMap,
       istDate,
       sessionMap,
     );
+
+    // Cold serverless instance: keep last good 5/15/30 rows while 5m bars warm.
+    const prevShort = boardCache?.data.volumeChangeSpeed;
+    if (
+      volumeChangeSpeed.windows["5"].length === 0 &&
+      prevShort &&
+      prevShort.windows["5"].length > 0
+    ) {
+      volumeChangeSpeed = {
+        ...volumeChangeSpeed,
+        windows: {
+          ...volumeChangeSpeed.windows,
+          "5": prevShort.windows["5"],
+          "15": prevShort.windows["15"],
+          "30": prevShort.windows["30"],
+        },
+      };
+      scheduleSessionWarm(istDate);
+    }
 
     const data: ChartinkBoardResponse = {
       updatedAt,
@@ -689,7 +766,7 @@ export async function computeChartinkBoard(
     if (shortReady || sessionMap.size >= 80) {
       boardCache = { at: now, data };
     } else {
-      boardCache = null;
+      // Keep prior boardCache for short-window reuse above; still kick a warm.
       scheduleSessionWarm(istDate);
     }
     return data;
