@@ -44,7 +44,16 @@ export function ChartinkClient() {
       // Cash boards + OI speed in parallel — show OI speed as soon as it lands.
       const boardP = fetch(`/api/chartink/board${q}`, { signal: ctrl.signal })
         .then(async (res) => {
-          const json = (await res.json()) as ChartinkBoardResponse;
+          let json: ChartinkBoardResponse;
+          try {
+            json = (await res.json()) as ChartinkBoardResponse;
+          } catch {
+            throw new Error(
+              res.ok
+                ? "Failed to load Chartink board"
+                : `Chartink board HTTP ${res.status}`,
+            );
+          }
           if (!res.ok && !json.bullVsBear) {
             throw new Error(json.error || "Failed to load Chartink board");
           }
